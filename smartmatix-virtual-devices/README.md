@@ -537,11 +537,15 @@ Bei virtuellen Thermostaten kann stattdessen **Solltemperatur der Heizgruppe
 im Raum** gewählt werden. Das Plugin ermittelt die Heizgruppe über den Raum,
 dem das virtuelle Thermostat in der Homematic IP App zugeordnet ist. Dafür muss
 das virtuelle Gerät bereits in der HCU aufgenommen und einem Raum mit genau
-einer Heizgruppe zugeordnet sein. Fehlt diese Zuordnung oder ist sie
+einer Heizgruppe zugeordnet sein. Das Plugin erkennt sein Thermostat im aktuellen
+HCU-Systemzustand an Plugin-ID und Plugin-Gerätekennung, nicht am Anzeigenamen.
+Fehlt diese Zuordnung oder ist sie
 mehrdeutig, wird der Kalendertermin nicht auf eine andere Gruppe umgeleitet.
 Für dieses Ziel aktiviert das Plugin den HCU-Party-Modus mit der Solltemperatur
 des Termins und dessen Endzeit. Die Nachlaufzeit wird zur Endzeit addiert; das
-Ende verwaltet die HCU selbst. Wird der Termin nach Aktivierung gekürzt oder
+Ende verwaltet die HCU selbst. Erkennt das Plugin beim Kalenderabruf eine
+Verlängerung des laufenden Termins, übermittelt es die spätere Endzeit.
+Wird der Termin nach Aktivierung gekürzt oder
 entfernt, läuft der bereits aktivierte Party-Modus dennoch bis zur übermittelten
 Endzeit weiter.
 

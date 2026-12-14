@@ -282,14 +282,22 @@ function create({
     // Ein Termin läuft gerade
     if (active) {
       const key = `${active.uid}|${active.start.getTime()}`;
+      const endTime = new Date(Math.ceil((active.end.getTime() + trail) / 60_000) * 60_000);
 
-      // Bereits für diesen Termin geschaltet
-      if (stored?.eventKey === key) return;
+      if (stored?.eventKey === key) {
+        // Die HCU kennt nur die bereits bestätigte Endzeit, nicht den aktualisierten Kalender.
+        if (stored.managedByHcu && stored.target === config.target && endTime.getTime() > stored.endsAt) {
+          const schedule = await scheduleValue?.(deviceId, stored.target, stored.applied, endTime);
+          if (!schedule?.managedByHcu) throw new Error('Verlängerung des HCU-Party-Modus nicht bestätigt.');
+          stored.endsAt = endTime.getTime();
+          out.info(`Kalender: "${active.summary}" > ${deviceId} HCU-Party-Modus verlängert bis ${endTime.toISOString()}.`);
+        }
+        return;
+      }
 
       // Anderer Termin lief noch: erst dessen Wert zurückspielen
       if (stored) await restore(deviceId, stored, state);
 
-      const endTime = new Date(Math.ceil((active.end.getTime() + trail) / 60_000) * 60_000);
       const schedule = scheduleValue
         ? await scheduleValue(deviceId, config.target, config.value, endTime)
         : null;

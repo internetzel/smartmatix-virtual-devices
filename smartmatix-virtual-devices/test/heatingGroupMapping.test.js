@@ -150,22 +150,40 @@ test('setting a group temperature uses the ConnectAPI setpoint command', async (
   assert.equal(group.controlMode, 'MANUAL');
 });
 
-test('calendar heating target activates HCU Party Mode until the requested end time', async () => {
-  const group = { id: 'heating-group', setPointTemperature: 18 };
+test('calendar Party Mode resolves the owned thermostat by plugin device ID, not its name or cached HCU ID', async (t) => {
+  const group = { id: 'heating-group', type: 'HEATING', metaGroupId: 'room', setPointTemperature: 18 };
+  const remote = {
+    id: 'new-hcu-id', type: 'PLUGIN_EXTERNAL', pluginId: 'test.plugin',
+    pluginDeviceType: 'THERMOSTAT', pluginDeviceId: 'virtual-thermostat', label: 'Renamed in HCU',
+    functionalChannels: { '0': { groups: ['room'] } },
+  };
+  const foreign = {
+    ...remote, id: 'old-hcu-id', pluginId: 'another.plugin', label: 'Local name',
+    functionalChannels: { '0': { groups: ['other-room'] } },
+  };
+  t.mock.method(fakeDevices, 'getById', () => ({
+    deviceId: remote.pluginDeviceId, friendlyName: foreign.label, hcuDeviceId: foreign.id,
+  }));
   const plugin = Object.create(Plugin.prototype);
   plugin.pluginId = 'test.plugin';
   plugin._ws = { readyState: WebSocket.OPEN };
   plugin._pendingHmipRequests = new Map();
-  plugin._hmipSystemState = { groups: { [group.id]: group } };
-  plugin._heatingGroupForDevice = () => group;
+  plugin._hmipSystemState = {
+    devices: { [foreign.id]: foreign, [remote.id]: remote },
+    groups: {
+      room: { id: 'room', type: 'META' }, [group.id]: group,
+      'other-room': { id: 'other-room', type: 'META' },
+      other: { id: 'other', type: 'HEATING', metaGroupId: 'other-room' },
+    },
+  };
   const requests = [];
   plugin._send = (request) => requests.push(request);
   const previousTimezone = process.env.TZ;
 
   try {
     process.env.TZ = 'Europe/Berlin';
-    const response = plugin._activateHeatingPartyMode(
-      'virtual-thermostat',
+    const response = plugin._scheduleCalendarValue(
+      remote.pluginDeviceId, HEATING_GROUP_TARGET,
       21,
       new Date('2026-12-12T20:45:00.000Z'));
 
@@ -177,17 +195,46 @@ test('calendar heating target activates HCU Party Mode until the requested end t
     });
 
     plugin._handleSystemResponse({ id: requests[0].id, body: { code: 200 } });
-    await response;
+    assert.deepEqual(await response, { managedByHcu: true });
     assert.equal(group.setPointTemperature, 21);
+    assert.equal(await plugin._scheduleCalendarValue(remote.pluginDeviceId,
+      'setPointTemperature.setPointTemperature', 21, new Date()), null);
+    assert.equal(requests.length, 1);
   } finally {
     if (previousTimezone === undefined) delete process.env.TZ;
     else process.env.TZ = previousTimezone;
   }
 });
 
-test('calendar passes the event end plus trail to the HCU and does not restore locally', async () => {
+test('Party Mode refuses an unavailable snapshot, ambiguous thermostat, or removed thermostat', async () => {
+  const plugin = Object.create(Plugin.prototype);
+  plugin.pluginId = 'test.plugin';
+  plugin._send = () => assert.fail('Unexpected HCU request');
+  const activate = () => plugin._scheduleCalendarValue('local', HEATING_GROUP_TARGET, 21, new Date());
+  await assert.rejects(activate, /Systemzustand/);
+
+  const remote = {
+    id: 'one', pluginId: plugin.pluginId, pluginDeviceId: 'local', type: 'PLUGIN_EXTERNAL',
+    pluginDeviceType: 'THERMOSTAT', functionalChannels: { '1': { groups: ['heating'] } },
+  };
+  plugin._hmipSystemState = {
+    devices: { one: remote, two: { ...remote, id: 'two' } },
+    groups: { heating: { id: 'heating', type: 'HEATING' } },
+  };
+  await assert.rejects(activate, /mehrere/i);
+  const remove = (id) => plugin._handleSystemEvent({
+    body: { eventTransaction: { events: { '0': { pushEventType: 'DEVICE_REMOVED', id } } } },
+  });
+  remove('one');
+  assert.equal(plugin._heatingGroupForDevice('local').id, 'heating');
+  remove('two');
+  await assert.rejects(activate, /nicht.*gefunden/);
+});
+
+test('calendar preheats, extends Party Mode only for a later deadline, and never restores locally', async () => {
   const start = new Date('2026-12-12T20:00:00.000Z');
-  const eventEnd = new Date('2026-12-12T20:30:25.000Z');
+  const preheat = new Date('2026-12-12T19:45:00.000Z');
+  let eventEnd = new Date('2026-12-12T20:30:25.000Z');
   const requestedEnd = new Date('2026-12-12T20:41:00.000Z');
   const device = { deviceId: 'virtual-thermostat' };
   const config = {
@@ -197,6 +244,8 @@ test('calendar passes the event end plus trail to the HCU and does not restore l
     target: HEATING_GROUP_TARGET,
     value: 21,
     fetchEveryHours: 1,
+    leadEnabled: true,
+    leadMinutes: 15,
     trailEnabled: true,
     trailMinutes: 10,
   };
@@ -224,12 +273,26 @@ test('calendar passes the event end plus trail to the HCU and does not restore l
   });
 
   try {
-    await scheduler.tick(start);
+    await scheduler.tick(new Date(preheat.getTime() - 60_000));
+    assert.equal(calls.length, 0);
+    await scheduler.tick(preheat);
     assert.equal(calls.length, 1);
     assert.equal(calls[0][3].getTime(), requestedEnd.getTime());
     assert.equal(state.devices[device.deviceId].managedByHcu, true);
 
+    eventEnd = new Date('2026-12-12T21:00:00.000Z');
+    const extendedEnd = new Date('2026-12-12T21:10:00.000Z');
+    await scheduler.refreshDevice(device.deviceId);
+    await scheduler.tick(start);
     await scheduler.tick(requestedEnd);
+    assert.deepEqual(calls.map((args) => args[3]), [requestedEnd, extendedEnd]);
+    assert.equal(state.devices[device.deviceId].endsAt, extendedEnd.getTime());
+
+    eventEnd = requestedEnd;
+    await scheduler.refreshDevice(device.deviceId);
+    await scheduler.tick(requestedEnd);
+    await scheduler.tick(extendedEnd);
+    assert.equal(calls.length, 2);
     assert.deepEqual(writes, []);
     assert.deepEqual(state.devices, {});
   } finally {

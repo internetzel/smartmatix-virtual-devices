@@ -325,6 +325,7 @@ class Plugin {
   _onClose(code, reason) {
     const r = reason ? reason.toString() : '>';
     log.warn(`WebSocket getrennt (Code: ${code}, Grund: ${r})`);
+    this._hmipSystemState = null;
 
     if (!this._stopping) {
       this._scheduleReconnect();
@@ -1253,16 +1254,23 @@ class Plugin {
    * @returns {object}
    */
   _heatingGroupForDevice(deviceId) {
-    const device = devices.getById(deviceId);
-    const remote = device?.hcuDeviceId
-      ? this._hmipSystemState?.devices?.[device.hcuDeviceId]
-      : null;
-    if (!remote) throw new Error('Virtuelles Thermostat ist der HCU noch nicht zugeordnet.');
+    const state = this._hmipSystemState;
+    if (!state) throw new Error('Kein aktueller HCU-Systemzustand für die Heizgruppenzuordnung verfügbar.');
+
+    // Namen und gespeicherte HCU-IDs können sich nach Umbenennung oder Neuaufnahme unterscheiden.
+    const thermostats = Object.values(state.devices).filter((entry) =>
+      entry.type === 'PLUGIN_EXTERNAL' && entry.pluginDeviceType === 'THERMOSTAT'
+      && entry.pluginId === this.pluginId && entry.pluginDeviceId === deviceId);
+    if (thermostats.length !== 1) {
+      throw new Error(thermostats.length === 0
+        ? `Virtuelles Thermostat "${deviceId}" des Plugins "${this.pluginId}" im HCU-Systemzustand nicht gefunden.`
+        : `Mehrere virtuelle Thermostate mit der Plugin-Gerätekennung "${deviceId}" im HCU-Systemzustand gefunden.`);
+    }
 
     const groupIds = new Set(
-      Object.values(remote.functionalChannels ?? {})
+      Object.values(thermostats[0].functionalChannels ?? {})
         .flatMap((channel) => Array.isArray(channel.groups) ? channel.groups : []));
-    const groups = Object.values(this._hmipSystemState?.groups ?? {});
+    const groups = Object.values(state.groups ?? {});
     const roomIds = new Set([...groupIds].filter((id) =>
       groups.some((group) => group.id === id && group.type === 'META')));
     const matches = groups.filter((group) =>
@@ -1677,12 +1685,15 @@ class Plugin {
     const code = message?.body?.code;
     if (code !== 200) {
       log.warn(`Systemzustand nicht abrufbar (Code ${code}). `
-        + 'Umbenennungen aus der App koennen nicht zugeordnet werden.');
+        + 'Heizgruppen und Umbenennungen aus der App koennen nicht zugeordnet werden.');
       return;
     }
 
     const remote = message?.body?.body?.devices;
-    if (!remote || typeof remote !== 'object') return;
+    if (!remote || typeof remote !== 'object') {
+      log.warn('HCU-Systemzustand ohne Geräteliste empfangen; keine Heizgruppenzuordnung möglich.');
+      return;
+    }
     this._hmipSystemState = message.body.body;
 
     const own = devices.getAll().filter((d) => !d.hcuDeviceId);
@@ -1745,6 +1756,11 @@ class Plugin {
         if (event.id && this._hmipSystemState?.groups) {
           delete this._hmipSystemState.groups[event.id];
         }
+        continue;
+      }
+
+      if (event?.pushEventType === 'DEVICE_REMOVED') {
+        if (event.id && this._hmipSystemState) delete this._hmipSystemState.devices[event.id];
         continue;
       }
 
