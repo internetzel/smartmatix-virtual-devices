@@ -112,6 +112,8 @@ class Plugin {
 
     // Kennung der laufenden Systemzustandsabfrage
     this._systemStateRequestId = null;
+    this._hmipSystemState = null;
+    this._pendingHmipRequests = new Map();
 
     // Backup-/Restore-Manager (backup-plugin-data).
     this._backupManager = backup.create({
@@ -139,6 +141,7 @@ class Plugin {
       port:          ENDPOINT_PORT,
       getDeviceById: (deviceId) => devices.getById(deviceId),
       getTargets:    (deviceType) => mappings.getTargets(deviceType),
+      getOutboundTargets: (deviceType) => mappings.getOutboundTargets(deviceType),
       getRules:      (deviceId) => mappings.getRules(deviceId),
       saveRules:     (deviceId, rules, lang) => this._saveMappingRules(deviceId, rules, lang),
       getOutbound:   (deviceId) => mappings.getOutboundCalls(deviceId),
@@ -161,6 +164,8 @@ class Plugin {
       getConfig:  (deviceId) => mappings.getCalendar(deviceId),
       readValue:  (deviceId, target) => this._readAttribute(deviceId, target),
       writeValue: (deviceId, target, value) => this._writeAttribute(deviceId, target, value),
+      scheduleValue: (deviceId, target, value, endTime) =>
+        this._scheduleCalendarValue(deviceId, target, value, endTime),
       logger:     log,
     });
 
@@ -1190,7 +1195,9 @@ class Plugin {
     }
 
     // Fehlende Features anlegen, damit die Ziele der Regeln tatsächlich existieren
-    const needed = new Set(clean.map((r) => r.target.split('.')[0]));
+    const needed = new Set(clean
+      .filter((r) => r.target !== mappings.HEATING_GROUP_TARGET)
+      .map((r) => r.target.split('.')[0]));
     this._ensureFeatures(deviceId, needed);
 
     return { ok: true, rules: clean };
@@ -1241,6 +1248,128 @@ class Plugin {
   }
 
   /**
+   * Ermittelt die Heizgruppe des Raums, dem das virtuelle Thermostat zugeordnet ist.
+   * @param {string} deviceId
+   * @returns {object}
+   */
+  _heatingGroupForDevice(deviceId) {
+    const device = devices.getById(deviceId);
+    const remote = device?.hcuDeviceId
+      ? this._hmipSystemState?.devices?.[device.hcuDeviceId]
+      : null;
+    if (!remote) throw new Error('Virtuelles Thermostat ist der HCU noch nicht zugeordnet.');
+
+    const groupIds = new Set(
+      Object.values(remote.functionalChannels ?? {})
+        .flatMap((channel) => Array.isArray(channel.groups) ? channel.groups : []));
+    const groups = Object.values(this._hmipSystemState?.groups ?? {});
+    const roomIds = new Set([...groupIds].filter((id) =>
+      groups.some((group) => group.id === id && group.type === 'META')));
+    const matches = groups.filter((group) =>
+      group.type === 'HEATING'
+      && (groupIds.has(group.id) || roomIds.has(group.metaGroupId)));
+
+    if (matches.length !== 1) {
+      throw new Error(matches.length === 0
+        ? 'Im Raum des virtuellen Thermostats wurde keine Heizgruppe gefunden.'
+        : 'Dem Raum des virtuellen Thermostats sind mehrere Heizgruppen zugeordnet.');
+    }
+    return matches[0];
+  }
+
+  /**
+   * Setzt die Solltemperatur der zugeordneten Heizgruppe und wartet auf die HCU-Antwort.
+   * @param {string} deviceId
+   * @param {number} value
+   * @returns {Promise<void>}
+   */
+  _setHeatingGroupTemperature(deviceId, value) {
+    const group = this._heatingGroupForDevice(deviceId);
+    return this._setHeatingGroupTemperatureForGroup(group.id, value);
+  }
+
+  _setHeatingGroupTemperatureForGroup(groupId, value) {
+    const group = this._hmipSystemState?.groups?.[groupId];
+    if (!group) throw new Error('Heizgruppe ist im HCU-Systemzustand nicht verfügbar.');
+    const previous = group.setPointTemperature;
+
+    return this._sendHeatingGroupRequest(
+      groupId,
+      '/hmip/group/heating/setSetPointTemperature',
+      { setPointTemperature: value },
+      (currentGroup) => {
+        if (sameValue(currentGroup.setPointTemperature, previous)) {
+          currentGroup.setPointTemperature = value;
+        }
+        currentGroup.controlMode = 'MANUAL';
+      });
+  }
+
+  _activateHeatingPartyMode(deviceId, temperature, endTime) {
+    const group = this._heatingGroupForDevice(deviceId);
+    if (!(endTime instanceof Date) || !Number.isFinite(endTime.getTime())) {
+      throw new Error('Ungültige Endzeit für den HCU-Party-Modus.');
+    }
+
+    const apiEndTime = new Date(Math.ceil(endTime.getTime() / 60_000) * 60_000);
+    const previous = group.setPointTemperature;
+    return this._sendHeatingGroupRequest(
+      group.id,
+      '/hmip/group/heating/activatePartyMode',
+      { temperature, endTime: this._formatHmipDateTime(apiEndTime) },
+      (currentGroup) => {
+        if (sameValue(currentGroup.setPointTemperature, previous)) {
+          currentGroup.setPointTemperature = temperature;
+        }
+      });
+  }
+
+  _formatHmipDateTime(date) {
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${date.getFullYear()}_${pad(date.getMonth() + 1)}_${pad(date.getDate())} `
+      + `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  async _scheduleCalendarValue(deviceId, targetId, value, endTime) {
+    if (targetId !== mappings.HEATING_GROUP_TARGET) return null;
+    await this._activateHeatingPartyMode(deviceId, value, endTime);
+    return { managedByHcu: true };
+  }
+
+  _sendHeatingGroupRequest(groupId, path, body, applyResponse) {
+    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Keine Verbindung zur HCU.');
+    }
+
+    const id = uuidv4();
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pendingHmipRequests.delete(id);
+        reject(new Error('Zeitüberschreitung beim HCU-Heizgruppenbefehl.'));
+      }, 15_000);
+      if (typeof timer.unref === 'function') timer.unref();
+      this._pendingHmipRequests.set(id, {
+        groupId,
+        applyResponse,
+        resolve,
+        reject,
+        timer,
+      });
+
+      this._send({
+        id,
+        pluginId: this.pluginId,
+        type: 'HMIP_SYSTEM_REQUEST',
+        body: {
+          path,
+          body: { ...body, groupId },
+        },
+      });
+    });
+  }
+
+  /**
    * Liest den aktuellen Wert eines Attributs.
    *
    * @param   {string} deviceId
@@ -1248,6 +1377,15 @@ class Plugin {
    * @returns {*} Wert, ersatzweise der Vorgabewert aus dem Katalog
    */
   _readAttribute(deviceId, targetId) {
+    if (targetId === mappings.HEATING_GROUP_TARGET) {
+      const group = this._heatingGroupForDevice(deviceId);
+      const value = group?.setPointTemperature;
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new Error('Solltemperatur der Heizgruppe ist nicht verfügbar.');
+      }
+      return value;
+    }
+
     const device = devices.getById(deviceId);
     if (!device) return null;
 
@@ -1270,6 +1408,10 @@ class Plugin {
    * @param {*}      value
    */
   _writeAttribute(deviceId, targetId, value) {
+    if (targetId === mappings.HEATING_GROUP_TARGET) {
+      return this._setHeatingGroupTemperature(deviceId, value);
+    }
+
     const device = devices.getById(deviceId);
     if (!device) return;
 
@@ -1340,7 +1482,7 @@ class Plugin {
     }
 
     // Zielattribut anlegen, falls das Geraet es noch nicht besitzt
-    if (clean.enabled && clean.target) {
+    if (clean.enabled && clean.target && clean.target !== mappings.HEATING_GROUP_TARGET) {
       this._ensureFeatures(deviceId, new Set([clean.target.split('.')[0]]));
     }
 
@@ -1513,6 +1655,23 @@ class Plugin {
    * Mehrdeutige Namen werden übergangen und protokolliert.
    */
   _handleSystemResponse(message) {
+    const pending = this._pendingHmipRequests.get(message?.id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this._pendingHmipRequests.delete(message.id);
+
+      const code = message?.body?.code;
+      if (code !== 200) {
+        pending.reject(new Error(`ConnectAPI-Antwortcode ${code}`));
+        return;
+      }
+
+      const group = this._hmipSystemState?.groups?.[pending.groupId];
+      if (group) pending.applyResponse(group);
+      pending.resolve();
+      return;
+    }
+
     if (message?.id !== this._systemStateRequestId) return;
 
     const code = message?.body?.code;
@@ -1524,6 +1683,7 @@ class Plugin {
 
     const remote = message?.body?.body?.devices;
     if (!remote || typeof remote !== 'object') return;
+    this._hmipSystemState = message.body.body;
 
     const own = devices.getAll().filter((d) => !d.hcuDeviceId);
     let mapped = 0;
@@ -1573,13 +1733,36 @@ class Plugin {
     for (const key of Object.keys(events).sort((a, b) => Number(a) - Number(b))) {
       const event = events[key];
 
+      if (event?.pushEventType === 'GROUP_ADDED' || event?.pushEventType === 'GROUP_CHANGED') {
+        if (event.group?.id && this._hmipSystemState) {
+          this._hmipSystemState.groups ??= {};
+          this._hmipSystemState.groups[event.group.id] = event.group;
+        }
+        continue;
+      }
+
+      if (event?.pushEventType === 'GROUP_REMOVED') {
+        if (event.id && this._hmipSystemState?.groups) {
+          delete this._hmipSystemState.groups[event.id];
+        }
+        continue;
+      }
+
       // DEVICE_ADDED liefert das Geraet mit dem Namen, den das Plugin vergeben hat
       if (event?.pushEventType === 'DEVICE_ADDED') {
+        if (event.device?.id && this._hmipSystemState) {
+          this._hmipSystemState.devices ??= {};
+          this._hmipSystemState.devices[event.device.id] = event.device;
+        }
         this._linkRemoteDevice(event.device);
         continue;
       }
 
       if (event?.pushEventType !== 'DEVICE_CHANGED') continue;
+      if (event.device?.id && this._hmipSystemState) {
+        this._hmipSystemState.devices ??= {};
+        this._hmipSystemState.devices[event.device.id] = event.device;
+      }
       if (this._applyRemoteName(event.device)) renamed++;
     }
 
@@ -1656,9 +1839,9 @@ class Plugin {
    *
    * @param   {string} deviceId
    * @param   {object} incoming – { name: wert, … }
-   * @returns {{ applied: Array, ignored: Array }}
+   * @returns {Promise<{ applied: Array, ignored: Array }>}
    */
-  _applyIncomingData(deviceId, incoming) {
+  async _applyIncomingData(deviceId, incoming) {
     const lang   = this._lang;
     const device = devices.getById(deviceId);
     if (!device) return { applied: [], ignored: [{ reason: t(lang, 'mapping.ignored.deviceGone') }] };
@@ -1674,11 +1857,24 @@ class Plugin {
       return { applied, ignored };
     }
 
-    // Features des Geräts mit den neuen Werten überschreiben
+    const groupUpdates = updates.filter((update) =>
+      update.target === mappings.HEATING_GROUP_TARGET);
+    const featureUpdates = updates.filter((update) =>
+      update.target !== mappings.HEATING_GROUP_TARGET);
+    const changedGroups = [];
+
+    for (const update of groupUpdates) {
+      const current = this._readAttribute(deviceId, update.target);
+      if (sameValue(current, update.value)) continue;
+      await this._writeAttribute(deviceId, update.target, update.value);
+      changedGroups.push(update);
+    }
+
+    // Features des virtuellen Geräts mit den regulären Werten überschreiben
     const features = (device.features ?? []).map((f) => ({ ...f }));
     const changed  = [];
 
-    for (const update of updates) {
+    for (const update of featureUpdates) {
       let feature = features.find((f) => f.type === update.featureType);
       if (!feature) {
         feature = { type: update.featureType };
@@ -1691,18 +1887,20 @@ class Plugin {
 
     // Liefert ein externes System denselben Wert erneut, ändert sich nichts.
     // Dann wird weder geschrieben noch ein STATUS_EVENT gesendet.
-    if (changed.length === 0) {
+    if (changed.length === 0 && changedGroups.length === 0) {
       log.debug(`Endpunkt-Daten fuer "${deviceId}" ohne Wertaenderung, kein Ereignis gesendet.`);
       return { applied, ignored };
     }
 
-    devicesStore.update(deviceId, { ...device, features });
-    devices.reload();
+    if (changed.length > 0) {
+      devicesStore.update(deviceId, { ...device, features });
+      devices.reload();
 
-    const fresh = devices.getById(deviceId);
-    this._sendStatusEvent(fresh);
+      const fresh = devices.getById(deviceId);
+      this._sendStatusEvent(fresh);
+    }
     log.info(`Endpunkt-Daten uebernommen fuer "${deviceId}":`,
-             changed.map((u) => `${u.target}=${u.value}`).join(', '));
+             [...changedGroups, ...changed].map((u) => `${u.target}=${u.value}`).join(', '));
 
     return { applied, ignored };
   }

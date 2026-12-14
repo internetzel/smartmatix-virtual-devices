@@ -54,7 +54,10 @@ const crypto = require('crypto');
 
 const log = require('./logger');
 const { t } = require('./localization');
-const { getTargets, getTarget } = require('../constants/feature_catalog.js');
+const {
+  getTargets: getFeatureTargets,
+  getTarget: getFeatureTarget,
+} = require('../constants/feature_catalog.js');
 
 /**
  * Übersetzt einen Schlüssel und ersetzt Platzhalter der Form {name}.
@@ -69,7 +72,35 @@ function msg(lang, key, vars = {}) {
 }
 
 const SCHEMA_VERSION = 1;
+const HEATING_GROUP_TARGET = 'heatingGroup.setPointTemperature';
 const MAX_RULES_PER_DEVICE = 200;
+const HEATING_GROUP_TARGET_DEFINITION = Object.freeze({
+  id: HEATING_GROUP_TARGET,
+  featureType: 'heatingGroup',
+  attribute: 'setPointTemperature',
+  valueType: 'NUMBER',
+  required: false,
+  min: 5,
+  max: 30,
+});
+
+function getTargets(deviceType) {
+  const targets = getFeatureTargets(deviceType);
+  return deviceType === 'THERMOSTAT'
+    ? [...targets, HEATING_GROUP_TARGET_DEFINITION]
+    : targets;
+}
+
+function getTarget(deviceType, targetId) {
+  if (deviceType === 'THERMOSTAT' && targetId === HEATING_GROUP_TARGET) {
+    return HEATING_GROUP_TARGET_DEFINITION;
+  }
+  return getFeatureTarget(deviceType, targetId);
+}
+
+function getOutboundTargets(deviceType) {
+  return getFeatureTargets(deviceType);
+}
 
 // Platzhalter der Form {value1}, {value2} in der Zieladresse.
 // Die angehaengte Zahl verweist auf die Zeile innerhalb desselben Aufrufs.
@@ -168,7 +199,8 @@ function validateCalendar(config, deviceType, lang = 'de') {
     }
   }
 
-  const target = getTarget(deviceType, String(config?.target ?? ''));
+  const targetId = String(config?.target ?? '');
+  const target = getTarget(deviceType, targetId);
   
   if (!target) errors.push(msg(lang, 'calendar.error.targetMissing'));
 
@@ -708,7 +740,7 @@ function validateOutboundCalls(calls, deviceType, lang = 'de') {
 
     rows.forEach((row, ri) => {
       const rowNo  = ri + 1;
-      const source = getTarget(deviceType, String(row?.source ?? ''));
+      const source = getFeatureTarget(deviceType, String(row?.source ?? ''));
       if (!source) { fail(rowNo, 'mapping.error.targetInvalid'); rowError = true; return; }
 
       const passThrough = row?.passThrough === true;
@@ -896,11 +928,12 @@ function buildUrl(url, rowValues = []) {
 
 module.exports = {
   SCHEMA_VERSION, FILE_PATH,
+  HEATING_GROUP_TARGET,
   PLACEHOLDER_RE,
   getRules, setRules, getOutboundCalls, setOutboundCalls, removeRules, pruneRules,
   validateRules, evaluate, coerce, msg,
   getCalendar, setCalendar, validateCalendar, defaultCalendar,
   validateOutboundCalls, diffFeatures, flattenFeatures,
   evaluateOutbound, buildCall, buildUrl, valueForRow,
-  getTargets, getTarget,
+  getTargets, getTarget, getOutboundTargets,
 };

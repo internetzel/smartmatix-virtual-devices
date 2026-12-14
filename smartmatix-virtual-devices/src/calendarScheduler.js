@@ -11,8 +11,8 @@
  *   2. Jede Minute wird geprüft, ob ein Termin beginnt oder endet.
  *   3. Beim Beginn wird der bisherige Wert gesichert und der eingestellte Wert
  *      geschrieben.
- *   4. Beim Ende wird der gesicherte Wert zurückgeschrieben – aber nur, wenn in
- *      der Zwischenzeit niemand von Hand eingegriffen hat.
+ *   4. Beim Ende wird der gesicherte Zustand wiederhergestellt – aber nur, wenn
+ *      in der Zwischenzeit niemand von Hand eingegriffen hat.
  *
  * ==================
  */
@@ -131,12 +131,33 @@ function sameValue(a, b) {
  * @param {function} options.getDevices     () => alle Geräte
  * @param {function} options.getConfig      (deviceId) => Kalendereinstellungen
  * @param {function} options.readValue      (deviceId, target) => aktueller Wert
- * @param {function} options.writeValue     (deviceId, target, value) => void
+ * @param {function} options.writeValue     (deviceId, target, value) => void | Promise<void>
+ * @param {function} [options.scheduleValue] (deviceId, target, value, endTime) => object
+ * @param {function} [options.loadState] () => object
+ * @param {function} [options.saveState] (state) => void
  * @param {object}   [options.logger]
  */
-function create({ getDevices, getConfig, readValue, writeValue, logger } = {}) {
+function create({
+  getDevices,
+  getConfig,
+  readValue,
+  writeValue,
+  scheduleValue,
+  loadState: readState = loadState,
+  saveState: writeStateToStore = saveState,
+  logger,
+} = {}) {
   for (const [name, fn] of Object.entries({ getDevices, getConfig, readValue, writeValue })) {
     if (typeof fn !== 'function') throw new Error(`[calendarScheduler] ${name} ist erforderlich.`);
+  }
+  for (const [name, fn] of Object.entries({
+    scheduleValue,
+    loadState: readState,
+    saveState: writeStateToStore,
+  })) {
+    if (fn !== undefined && typeof fn !== 'function') {
+      throw new Error(`[calendarScheduler] ${name} muss eine Funktion sein.`);
+    }
   }
 
   const out = logger ?? log;
@@ -245,7 +266,7 @@ function create({ getDevices, getConfig, readValue, writeValue, logger } = {}) {
    * @param {Date}   now
    * @param {object} state – gemeinsamer Zustand, wird verändert
    */
-  function applyDevice(deviceId, now, state) {
+  async function applyDevice(deviceId, now, state) {
     const config = getConfig(deviceId);
     if (!config?.enabled || !config.target) return;
 
@@ -266,10 +287,15 @@ function create({ getDevices, getConfig, readValue, writeValue, logger } = {}) {
       if (stored?.eventKey === key) return;
 
       // Anderer Termin lief noch: erst dessen Wert zurückspielen
-      if (stored) restore(deviceId, stored, state);
+      if (stored) await restore(deviceId, stored, state);
 
-      const previous = readValue(deviceId, config.target);
-      writeValue(deviceId, config.target, config.value);
+      const endTime = new Date(Math.ceil((active.end.getTime() + trail) / 60_000) * 60_000);
+      const schedule = scheduleValue
+        ? await scheduleValue(deviceId, config.target, config.value, endTime)
+        : null;
+      const managedByHcu = schedule?.managedByHcu === true;
+      const previous = managedByHcu ? null : readValue(deviceId, config.target);
+      if (!managedByHcu) await writeValue(deviceId, config.target, config.value);
 
       state.devices[deviceId] = {
         eventKey:  key,
@@ -277,35 +303,42 @@ function create({ getDevices, getConfig, readValue, writeValue, logger } = {}) {
         target:    config.target,
         previous,
         applied:   config.value,
+        managedByHcu,
         startedAt: Date.now(),
-        endsAt:    active.end.getTime() + trail,
+        endsAt:    endTime.getTime(),
       };
 
-      out.info(`Kalender: "${active.summary}" gestartet > ${deviceId} `
-        + `${config.target} = ${config.value} (vorher ${previous}).`);
+      const detail = managedByHcu
+        ? `${config.target} = ${config.value} bis ${endTime.toISOString()} (HCU-Party-Modus).`
+        : `${config.target} = ${config.value} (vorher ${previous}).`;
+      out.info(`Kalender: "${active.summary}" gestartet > ${deviceId} ${detail}`);
       return;
     }
 
     // Kein Termin läuft, aber es war einer aktiv
-    if (stored) restore(deviceId, stored, state);
+    if (stored) await restore(deviceId, stored, state);
   }
 
   /**
-   * Spielt den gesicherten Wert zurück, sofern niemand von Hand eingegriffen hat.
+   * Stellt den gesicherten Zustand wieder her, sofern niemand von Hand eingegriffen hat.
    * @param {string} deviceId
    * @param {object} stored
    * @param {object} state
    */
-  function restore(deviceId, stored, state) {
-    const current = readValue(deviceId, stored.target);
-
-    if (!sameValue(current, stored.applied)) {
-      out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} bleibt auf ${current}, `
-        + 'weil der Wert zwischenzeitlich geaendert wurde.');
+  async function restore(deviceId, stored, state) {
+    if (stored.managedByHcu) {
+      out.info(`Kalender: "${stored.summary}" beendet > ${deviceId}; `
+        + 'der HCU-Party-Modus endet selbststaendig.');
     } else {
-      writeValue(deviceId, stored.target, stored.previous);
-      out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} `
-        + `${stored.target} zurueck auf ${stored.previous}.`);
+      const current = readValue(deviceId, stored.target);
+      if (!sameValue(current, stored.applied)) {
+        out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} bleibt auf ${current}, `
+          + 'weil der Wert zwischenzeitlich geaendert wurde.');
+      } else {
+        await writeValue(deviceId, stored.target, stored.previous);
+        out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} `
+          + `${stored.target} zurueck auf ${stored.previous}.`);
+      }
     }
 
     delete state.devices[deviceId];
@@ -338,18 +371,18 @@ function create({ getDevices, getConfig, readValue, writeValue, logger } = {}) {
       await refreshAll();
     }
 
-    const state = loadState();
+    const state = readState();
     const before = JSON.stringify(state.devices);
 
     for (const device of getDevices()) {
       try {
-        applyDevice(device.deviceId, now, state);
+        await applyDevice(device.deviceId, now, state);
       } catch (err) {
         out.error(`Kalender: Fehler bei "${device.deviceId}":`, err.message);
       }
     }
 
-    if (JSON.stringify(state.devices) !== before) saveState(state);
+    if (JSON.stringify(state.devices) !== before) writeStateToStore(state);
   }
 
   // ---------------------------------------------------------------------------

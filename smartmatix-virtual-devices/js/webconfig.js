@@ -202,7 +202,23 @@
   // --- Zuordnung ---
 
   let targets = [];
+  let outboundTargets = [];
   let rules   = [];
+  let deviceType = '';
+  const heatingGroupTarget = {
+    id: 'heatingGroup.setPointTemperature',
+    featureType: 'heatingGroup',
+    attribute: 'setPointTemperature',
+    valueType: 'NUMBER',
+    min: 5,
+    max: 30,
+  };
+
+  function targetOptionLabel(target) {
+    return target.id === heatingGroupTarget.id
+      ? T.calHeatingGroupTarget
+      : target.id + (target.required ? ' – ' + MAP.mapRequired : '');
+  }
 
   const rulesEl = document.getElementById('rules');
   const msgEl   = document.getElementById('mapmsg');
@@ -227,6 +243,10 @@
 
     const data = await res.json();
     targets  = data.targets  || [];
+    outboundTargets = Array.isArray(data.outboundTargets)
+      ? data.outboundTargets
+      : targets.filter((target) => target.id !== heatingGroupTarget.id);
+    deviceType = data.deviceType || '';
     rules    = data.rules    || [];
     outRules = data.outbound || [];
     calendar  = data.calendar || null;
@@ -432,7 +452,7 @@
     targets.forEach(t => {
       const op = document.createElement('option');
       op.value = t.id;
-      op.textContent = t.id + (t.required ? ' – ' + MAP.mapRequired : '');
+      op.textContent = targetOptionLabel(t);
       if (t.id === rule.target) op.selected = true;
       sel.appendChild(op);
     });
@@ -511,7 +531,7 @@
   function renderOut() {
     outEl.textContent = '';
 
-    if (targets.length === 0) {
+    if (outboundTargets.length === 0) {
       const p = document.createElement('div');
       p.className = 'empty'; p.textContent = MAP.mapNoTargets;
       outEl.appendChild(p);
@@ -572,7 +592,7 @@
     addRow.classList.add('addbtn-spaced');
     addRow.textContent = '+ ' + MAP.outAddRow;
     addRow.addEventListener('click', () => {
-      call.rows.push({ source: targets[0]?.id, passThrough: false, pairs: [{ from: null, to: '' }] });
+      call.rows.push({ source: outboundTargets[0]?.id, passThrough: false, pairs: [{ from: null, to: '' }] });
       renderOut();
     });
     box.appendChild(addRow);
@@ -582,7 +602,7 @@
 
   /** Baut eine Zeile: Attribut, Wertepaare, Durchreichen. */
   function rowBox(call, row, rowIndex) {
-    const target = targets.find(t => t.id === row.source) || targets[0];
+    const target = outboundTargets.find(t => t.id === row.source) || outboundTargets[0];
     row.source = target.id;
     if (!Array.isArray(row.pairs)) row.pairs = [];
 
@@ -596,10 +616,10 @@
     num.textContent = '{value' + (rowIndex + 1) + '}';
 
     const sel = document.createElement('select');
-    targets.forEach(t => {
+    outboundTargets.forEach(t => {
       const op = document.createElement('option');
       op.value = t.id;
-      op.textContent = t.id + (t.required ? ' – ' + MAP.mapRequired : '');
+      op.textContent = targetOptionLabel(t);
       if (t.id === row.source) op.selected = true;
       sel.appendChild(op);
     });
@@ -734,6 +754,14 @@
 
   let calValueEl = null;
 
+  function getCalendarTargets() {
+    if (deviceType !== 'THERMOSTAT'
+      || targets.some((target) => target.id === heatingGroupTarget.id)) {
+      return targets;
+    }
+    return [...targets, heatingGroupTarget];
+  }
+
   // Anleitung passend zum gewaehlten Anbieter.
   function renderHelp() {
     const map = { google: T.calHelpGoogle, outlook: T.calHelpOutlook, ical: T.calHelpIcal };
@@ -742,7 +770,7 @@
 
   // Baut das Wertfeld passend zum gewaehlten Zielattribut.
   function renderCalValue() {
-    const target = targets.find(t => t.id === targetEl.value);
+    const target = getCalendarTargets().find(t => t.id === targetEl.value);
     valWrap.textContent = '';
     calValueEl = valueInput(target, calendar?.value);
     calValueEl.id = 'calvalwrap-input';
@@ -791,10 +819,10 @@
     applyCalVisibility();
 
     targetEl.textContent = '';
-    targets.forEach(t => {
+    getCalendarTargets().forEach(t => {
       const op = document.createElement('option');
       op.value = t.id;
-      op.textContent = t.id + (t.required ? ' \u2013 ' + MAP.mapRequired : '');
+      op.textContent = targetOptionLabel(t);
       if (t.id === calendar.target) op.selected = true;
       targetEl.appendChild(op);
     });
@@ -947,7 +975,7 @@
   document.getElementById('outadd').addEventListener('click', () => {
     outRules.push({
       url:  '',
-      rows: [{ source: targets[0]?.id, passThrough: false, pairs: [{ from: null, to: '' }] }],
+      rows: [{ source: outboundTargets[0]?.id, passThrough: false, pairs: [{ from: null, to: '' }] }],
     });
     renderOut();
   });
@@ -1080,6 +1108,7 @@
   function clearSensitiveData() {
     // Zwischengespeicherte Daten verwerfen
     targets      = [];
+    outboundTargets = [];
     rules        = [];
     outRules     = [];
     calendar     = null;

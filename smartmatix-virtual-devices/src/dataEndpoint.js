@@ -136,6 +136,7 @@ const PAGE_KEYS = {
   'calKeyword': 'endpoint.cal.keyword',
   'calKeywordHint': 'endpoint.cal.keywordHint',
   'calTarget': 'endpoint.cal.target',
+  'calHeatingGroupTarget': 'endpoint.cal.heatingGroupTarget',
   'calValue': 'endpoint.cal.value',
   'calHour': 'endpoint.cal.hour',
   'calInterval': 'endpoint.cal.interval',
@@ -388,6 +389,7 @@ function create({
   port     = DEFAULT_PORT,
   getDeviceById,
   getTargets,
+  getOutboundTargets,
   getRules,
   saveRules,
   getOutbound,
@@ -403,7 +405,7 @@ function create({
   logger,
 } = {}) {
   for (const [name, fn] of Object.entries({
-    getDeviceById, getTargets, getRules, saveRules,
+    getDeviceById, getTargets, getOutboundTargets, getRules, saveRules,
     getOutbound, saveOutbound, testOutbound,
     getCalendar, saveCalendar, fetchCalendar, calendarStatus,
     rotatePassword, deviceTypeName, applyData })) {
@@ -619,6 +621,7 @@ function create({
       return sendJSON(res, 200, {
         deviceType: device.deviceType,
         targets:    getTargets(device.deviceType),
+        outboundTargets: getOutboundTargets(device.deviceType),
         rules:      getRules(entry.deviceId),
         outbound:   getOutbound(entry.deviceId),
         calendar:   getCalendar(entry.deviceId),
@@ -810,7 +813,7 @@ function create({
         return sendJSON(res, 400, { error: 'No values supplied' });
       }
 
-      const result = applyData(entry.deviceId, incoming);
+      const result = await applyData(entry.deviceId, incoming);
       const status = result.applied.length > 0 ? 200 : 422;
       
       return sendJSON(res, status, {

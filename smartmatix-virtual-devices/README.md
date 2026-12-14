@@ -308,6 +308,13 @@ eine Durchreich-Regel zu, gewinnt die Regel mit festem Wert.
 Namen und externe Werte werden ohne Beachtung der Groß-/Kleinschreibung verglichen.
 Werte ohne passende Regel werden verworfen und protokolliert, das Gerät bleibt unverändert.
 
+Für virtuelle Thermostate steht zusätzlich **Solltemperatur der Heizgruppe im Raum**
+als Ziel einer eingehenden Zuordnungsregel zur Verfügung. Beim Eintreffen passender
+Daten löst das Plugin die Heizgruppe des zugeordneten Raums auf und setzt deren
+Solltemperatur. Dafür muss das Thermostat in der HCU aufgenommen und einem Raum mit
+genau einer Heizgruppe zugeordnet sein. Das Ziel ist virtuell und wird nicht als
+Geräte-Feature an die HCU gemeldet.
+
 ### Anlieferung
 
 Die Adresse des Endpunkts steht auf der Konfigurationsseite in einem
@@ -522,14 +529,21 @@ passende Anleitung ein.
 ### Was bei einem Termin geschieht
 
 Pro Gerät wird ein Attribut und ein Wert festgelegt, etwa
-`setPointTemperature` auf 24. Beginnt ein Termin, sichert das Plugin den
-bisherigen Wert und schreibt den eingestellten. Endet der Termin, wird der
-gesicherte Wert zurückgeschrieben.
+`setPointTemperature` auf 24. Für normale Geräteziele sichert das Plugin den
+bisherigen Wert und schreibt ihn nach Terminende zurück, sofern der Wert nicht
+zwischenzeitlich von Hand geändert wurde.
 
-**Ausnahme:** Wurde der Wert während des Termins von Hand geändert – über die
-Homematic IP App, ein Zentralenprogramm oder die Einstellungen –, bleibt diese
-Änderung bestehen. Das Plugin erkennt das daran, dass der aktuelle Wert nicht
-mehr dem entspricht, den es selbst gesetzt hat.
+Bei virtuellen Thermostaten kann stattdessen **Solltemperatur der Heizgruppe
+im Raum** gewählt werden. Das Plugin ermittelt die Heizgruppe über den Raum,
+dem das virtuelle Thermostat in der Homematic IP App zugeordnet ist. Dafür muss
+das virtuelle Gerät bereits in der HCU aufgenommen und einem Raum mit genau
+einer Heizgruppe zugeordnet sein. Fehlt diese Zuordnung oder ist sie
+mehrdeutig, wird der Kalendertermin nicht auf eine andere Gruppe umgeleitet.
+Für dieses Ziel aktiviert das Plugin den HCU-Party-Modus mit der Solltemperatur
+des Termins und dessen Endzeit. Die Nachlaufzeit wird zur Endzeit addiert; das
+Ende verwaltet die HCU selbst. Wird der Termin nach Aktivierung gekürzt oder
+entfernt, läuft der bereits aktivierte Party-Modus dennoch bis zur übermittelten
+Endzeit weiter.
 
 Mit einem **Stichwort** lässt sich einschränken, welche Termine auslösen: nur
 Termine, deren Titel den Text enthält, Groß- und Kleinschreibung wird ignoriert.
