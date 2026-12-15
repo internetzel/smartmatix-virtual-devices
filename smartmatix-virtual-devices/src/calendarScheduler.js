@@ -162,12 +162,13 @@ function create({
 
   const out = logger ?? log;
 
-  // deviceId > { events: [...], fetchedAt, error }
+  // deviceId > { events: [...], fetchedAt, error, partyAttemptKey? }
   const cache = new Map();
 
   let ticker      = null;
   let lastFetchDay = null;
   let lastFetchAt  = null;
+  let pendingUpdate = Promise.resolve();
 
   // Abruf
 
@@ -175,9 +176,10 @@ function create({
    * Ruft den Kalender eines Geräts ab und legt die Termine des Zeitfensters ab.
    *
    * @param   {string} deviceId
+   * @param   {Date} [now] – Zeitpunkt für den Abgleich eines laufenden Party-Modus
    * @returns {Promise<{ ok: boolean, count?: number, error?: string }>}
    */
-  async function refreshDevice(deviceId) {
+  async function refreshDevice(deviceId, now) {
     const config = getConfig(deviceId);
     if (!config?.enabled || !config.url) {
       cache.delete(deviceId);
@@ -203,15 +205,17 @@ function create({
     cache.set(deviceId, { events: matching, fetchedAt: Date.now(), error: null });
     out.info(`Kalender fuer "${deviceId}": ${matching.length} passende(r) Termin(e) `
       + `von ${result.events.length} im Zeitfenster.`);
+    await applyAndSaveDevice(deviceId, now, true);
 
     return { ok: true, count: matching.length, total: result.events.length };
   }
 
   /**
    * Ruft die Kalender aller Geräte ab, die den Kalendermodus nutzen.
+   * @param {Date} [now] – Zeitpunkt für den Abgleich laufender Party-Modi
    * @returns {Promise<number>} Anzahl erfolgreicher Abrufe
    */
-  async function refreshAll() {
+  async function refreshAll(now) {
     // Mehrere Geräte teilen sich häufig einen Kalender. Jede Adresse wird
     // deshalb nur einmal geladen und das Ergebnis an alle Geräte verteilt, die sie verwenden.
     const byUrl = new Map();
@@ -242,6 +246,7 @@ function create({
         const config   = getConfig(deviceId);
         const matching = result.events.filter((e) => matchesKeyword(e.summary, config.keyword));
         cache.set(deviceId, { events: matching, fetchedAt: Date.now(), error: null });
+        await applyAndSaveDevice(deviceId, now, true);
         done++;
       }
 
@@ -256,6 +261,29 @@ function create({
     return done;
   }
 
+  /**
+   * Serialisiert Abruf und Tick, damit beide nicht denselben Termin gleichzeitig starten.
+   * @param {string} deviceId
+   * @param {Date} [now]
+   * @param {boolean} [afterRefresh]
+   */
+  function applyAndSaveDevice(deviceId, now, afterRefresh = false) {
+    pendingUpdate = pendingUpdate.then(async () => {
+      try {
+        const state = readState();
+        const before = JSON.stringify(state.devices);
+        try {
+          await applyDevice(deviceId, now ?? new Date(), state, afterRefresh);
+        } finally {
+          if (JSON.stringify(state.devices) !== before) writeStateToStore(state);
+        }
+      } catch (err) {
+        out.error(`Kalender: Fehler bei "${deviceId}"${afterRefresh ? ' nach Abruf' : ''}:`, err.message);
+      }
+    });
+    return pendingUpdate;
+  }
+
   // ---------------------------------------------------------------------------
   //  Auswertung
   // ---------------------------------------------------------------------------
@@ -265,43 +293,76 @@ function create({
    * @param {string} deviceId
    * @param {Date}   now
    * @param {object} state – gemeinsamer Zustand, wird verändert
+   * @param {boolean} [afterRefresh] – nur Party-Modus nach erfolgreichem Abruf abgleichen
    */
-  async function applyDevice(deviceId, now, state) {
+  async function applyDevice(deviceId, now, state, afterRefresh = false) {
     const config = getConfig(deviceId);
     if (!config?.enabled || !config.target) return;
 
     const entry  = cache.get(deviceId);
+    if (afterRefresh && entry?.error !== null) return;
     const events = entry?.events ?? [];
     const stored = state.devices[deviceId] ?? null;
+    if (afterRefresh && stored && (!stored.managedByHcu || stored.target !== config.target)) return;
 
-    // Vor- und Nachlauf verschieben die wirksamen Grenzen eines Termins
+    // Vor- und Nachlauf verschieben die wirksamen Grenzen eines Termins. Bei
+    // überlappenden Terminen zählt der mit dem spätesten Ende, damit der Beginn
+    // eines später endenden Termins (z. B. durch den Vorlauf) erkannt wird.
     const { lead, trail } = offsets(config);
-    const active = events.find((e) =>
-      e.start.getTime() - lead <= now.getTime() && e.end.getTime() + trail > now.getTime());
+    const active = events
+      .filter((e) => e.start.getTime() - lead <= now.getTime() && e.end.getTime() + trail > now.getTime())
+      .reduce((best, e) => (!best || e.end.getTime() > best.end.getTime() ? e : best), null);
 
     // Ein Termin läuft gerade
     if (active) {
       const key = `${active.uid}|${active.start.getTime()}`;
+      const sameEvent = stored?.eventKey === key;
+      if (!afterRefresh && (sameEvent || entry.partyAttemptKey === key)) return;
       const endTime = new Date(Math.ceil((active.end.getTime() + trail) / 60_000) * 60_000);
 
-      if (stored?.eventKey === key) {
-        // Die HCU kennt nur die bereits bestätigte Endzeit, nicht den aktualisierten Kalender.
-        if (stored.managedByHcu && stored.target === config.target && endTime.getTime() > stored.endsAt) {
-          const schedule = await scheduleValue?.(deviceId, stored.target, stored.applied, endTime);
-          if (!schedule?.managedByHcu) throw new Error('Verlängerung des HCU-Party-Modus nicht bestätigt.');
+      // Die HCU kennt nur die bereits bestätigte Endzeit, nicht den aktualisierten Kalender.
+      const partyRunning = stored?.managedByHcu === true && stored.target === config.target
+        && stored.endsAt > now.getTime();
+
+      if (partyRunning) {
+        // Beim Start eines überlappenden Termins nur verlängern; Änderungen am selben Termin
+        // werden ausschließlich nach erfolgreichem Kalenderabruf abgeglichen.
+        const changeEnd = afterRefresh
+          ? endTime.getTime() !== stored.endsAt
+          : endTime.getTime() > stored.endsAt;
+        if (changeEnd) {
+          entry.partyAttemptKey = key;
+          const schedule = await scheduleValue?.(deviceId, config.target, config.value, endTime);
+          if (!schedule?.managedByHcu) throw new Error('Anpassung des HCU-Party-Modus nicht bestätigt.');
+          const verb = endTime.getTime() > stored.endsAt ? 'verlängert' : 'verkürzt';
           stored.endsAt = endTime.getTime();
-          out.info(`Kalender: "${active.summary}" > ${deviceId} HCU-Party-Modus verlängert bis ${endTime.toISOString()}.`);
+          stored.applied = config.value;
+          out.info(`Kalender: "${active.summary}" > ${deviceId} HCU-Party-Modus ${verb} bis ${endTime.toISOString()}.`);
+        }
+        if (!sameEvent) {
+          stored.eventKey = key;
+          stored.summary  = active.summary;
+          out.info(`Kalender: "${active.summary}" gestartet > ${deviceId} im laufenden HCU-Party-Modus `
+            + `bis ${new Date(stored.endsAt).toISOString()}.`);
         }
         return;
       }
 
       // Anderer Termin lief noch: erst dessen Wert zurückspielen
-      if (stored) await restore(deviceId, stored, state);
+      if (stored && !afterRefresh) await restore(deviceId, stored, state);
 
+      // Auch bei Ablehnung erst beim nächsten Abruf erneut versuchen, nicht bei jedem Tick.
+      entry.partyAttemptKey = key;
       const schedule = scheduleValue
         ? await scheduleValue(deviceId, config.target, config.value, endTime)
         : null;
       const managedByHcu = schedule?.managedByHcu === true;
+      if (afterRefresh && !managedByHcu) {
+        if (stored?.managedByHcu) throw new Error('Aktivierung des HCU-Party-Modus nicht bestätigt.');
+        delete entry.partyAttemptKey;
+        return;
+      }
+      if (!managedByHcu) delete entry.partyAttemptKey;
       const previous = managedByHcu ? null : readValue(deviceId, config.target);
       if (!managedByHcu) await writeValue(deviceId, config.target, config.value);
 
@@ -323,7 +384,23 @@ function create({
       return;
     }
 
-    // Kein Termin läuft, aber es war einer aktiv
+    // Die HCU beendet den Party-Modus selbst. Ohne wirksamen Termin nur beim Abruf verkürzen.
+    if (stored?.managedByHcu && stored.endsAt > now.getTime()) {
+      if (afterRefresh) {
+        // Eine Minute Reserve, damit die Endzeit bei Ankunft des Befehls noch in der Zukunft liegt.
+        const endTime = new Date(Math.ceil((now.getTime() + 60_000) / 60_000) * 60_000);
+        if (endTime.getTime() < stored.endsAt) {
+          const schedule = await scheduleValue?.(deviceId, stored.target, stored.applied, endTime);
+          if (!schedule?.managedByHcu) throw new Error('Vorzeitiges Ende des HCU-Party-Modus nicht bestätigt.');
+          stored.endsAt = endTime.getTime();
+          out.info(`Kalender: Kein wirksamer Termin fuer "${deviceId}"; `
+            + `HCU-Party-Modus endet vorzeitig bis ${endTime.toISOString()}.`);
+        }
+      }
+      return;
+    }
+
+    // Kein Termin oder Party-Modus läuft mehr, aber es war einer aktiv
     if (stored) await restore(deviceId, stored, state);
   }
 
@@ -356,7 +433,8 @@ function create({
    * Ein Durchlauf: Abruf falls fällig, dann alle Geräte prüfen.
    * @param {Date} [now]
    */
-  async function tick(now = new Date()) {
+  async function tick(now) {
+    const tickTime = now ?? new Date();
     const config0 = getDevices()
       .map((d) => getConfig(d.deviceId))
       .find((c) => c?.enabled);
@@ -366,31 +444,22 @@ function create({
 
     if (every >= 24) {
       // Einmal taeglich zur eingestellten Stunde
-      const dayKey = now.toDateString();
-      if (lastFetchDay !== dayKey && now.getHours() >= hour) {
+      const dayKey = tickTime.toDateString();
+      if (lastFetchDay !== dayKey && tickTime.getHours() >= hour) {
         lastFetchDay = dayKey;
         out.info('Kalender: taeglicher Abruf.');
-        await refreshAll();
+        await refreshAll(now);
       }
-    } else if (lastFetchAt === null || now.getTime() - lastFetchAt >= every * 3600_000) {
+    } else if (lastFetchAt === null || tickTime.getTime() - lastFetchAt >= every * 3600_000) {
       // Im eingestellten Abstand
-      lastFetchAt = now.getTime();
+      lastFetchAt = tickTime.getTime();
       out.info(`Kalender: Abruf im ${every}-Stunden-Takt.`);
-      await refreshAll();
+      await refreshAll(now);
     }
-
-    const state = readState();
-    const before = JSON.stringify(state.devices);
 
     for (const device of getDevices()) {
-      try {
-        await applyDevice(device.deviceId, now, state);
-      } catch (err) {
-        out.error(`Kalender: Fehler bei "${device.deviceId}":`, err.message);
-      }
+      await applyAndSaveDevice(device.deviceId, now);
     }
-
-    if (JSON.stringify(state.devices) !== before) writeStateToStore(state);
   }
 
   // ---------------------------------------------------------------------------
