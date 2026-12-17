@@ -541,31 +541,37 @@ einer Heizgruppe zugeordnet sein. Das Plugin erkennt sein Thermostat im aktuelle
 HCU-Systemzustand an Plugin-ID und Plugin-Gerätekennung, nicht am Anzeigenamen.
 Fehlt diese Zuordnung oder ist sie
 mehrdeutig, wird der Kalendertermin nicht auf eine andere Gruppe umgeleitet.
-Für dieses Ziel aktiviert das Plugin den HCU-Party-Modus mit der Solltemperatur
-des Termins und dessen Endzeit, und zwar einmalig zum Beginn des Termins
-einschließlich Vorlauf. Die Nachlaufzeit wird zur Endzeit addiert; das Ende
-verwaltet die HCU selbst. Beginnt ein weiterer Termin (z. B. wegen des Vorlaufs),
-während der Party-Modus eines anderen noch läuft, sendet das Plugin zu diesem
-Beginn `activatePartyMode` erneut mit der späteren Endzeit und verlängert den
-Party-Modus so; er wird dadurch nicht verkürzt. Außerdem passt das Plugin die
-Endzeit eines laufenden Party-Modus nach einem Kalenderabruf in beide Richtungen
-an: Wurde der Termin verlängert, verkürzt oder durch einen kürzeren Termin
-ersetzt, sendet es `activatePartyMode` einmal erneut mit der neuen Endzeit.
-Der Abgleich erfolgt direkt beim erfolgreichen Kalenderabruf, ohne zusätzliches
-Polling. Neu erkannte Termine starten den Party-Modus sofort, wenn der Abruf in
-ihr wirksames Fenster fällt: vom Beginn minus Vorlauf bis zum Ende plus Nachlauf.
-Das gilt auch während des eigentlichen Meetings und ohne eingestellten Vorlauf.
-Entfällt durch Löschen, Verschieben oder Kürzen jeder aktuell wirksame Termin,
-wird die Endzeit auf eine volle Minute in etwa 1–2 Minuten gesetzt. Ein ohnehin
-früheres Ende bleibt erhalten; wiederholte Abrufe schieben dieses Auslaufen
-nicht hinaus. Besteht noch ein anderer wirksamer Termin, zählt stattdessen dessen
-Ende. Die HCU beendet den Party-Modus selbst; das Plugin stellt nicht pauschal
-auf Automatik um und schreibt keinen alten Sollwert zurück.
-Ein fehlgeschlagener Kalenderabruf löst kein vorzeitiges Beenden aus.
-Abgelehnte HCU-Befehle werden protokolliert und nicht bei jedem Tick wiederholt;
-beim nächsten erfolgreichen Kalenderabruf wird der Abgleich erneut versucht.
-Ob die HCU ein erneutes `activatePartyMode` nahtlos als Endzeit-Anpassung übernimmt
-und danach den vorherigen Zustand wiederherstellt, muss am Gerät geprüft werden.
+Für dieses Ziel setzt das Plugin zum Beginn des Termins (einschließlich Vorlauf)
+die Solltemperatur der Heizgruppe und stellt den vorherigen Zustand am Terminende
+wieder her. Der HCU-Party-Modus (`activatePartyMode`) wird bewusst nicht
+verwendet: Die HCU speichert dessen Endzeit hausweit im Funktionshome
+`INDOOR_CLIMATE` (`absenceType`/`absenceEndTime`), es gibt also immer nur **eine**
+Party-Endzeit fürs ganze Haus – die letzte gesetzte Endzeit galt für alle Räume,
+und Änderungen in der App übertrugen sich auf alle Räume. Über die Solltemperatur
+dagegen zählt jeder Raum unabhängig mit eigener Endzeit und eigenem Datum.
+
+Die Nachlaufzeit wird zur Endzeit addiert. Bei überlappenden oder
+aufeinanderfolgenden Terminen bleibt der Wert durchgehend gesetzt; es zählt der
+Termin mit dem spätesten Ende, ohne erneutes Schreiben. Jeder erfolgreiche Abruf
+gleicht unmittelbar ab: Neu erkannte Termine starten sofort, wenn der Abruf in
+ihr wirksames Fenster fällt (vom Beginn minus Vorlauf bis zum Ende plus
+Nachlauf), und ein entfallener Termin (gelöscht, verschoben oder gekürzt) wird
+direkt beim Abruf zurückgestellt, ohne auf den nächsten minütlichen Durchlauf zu
+warten. Ein fehlgeschlagener Kalenderabruf ändert dagegen nichts: Es wird weder
+geschaltet noch zurückgestellt, der letzte Zustand bleibt erhalten.
+
+Am Terminende stellt das Plugin den Zustand vor dem Termin wieder her: Lief die
+Heizgruppe zuvor im Automatikmodus, schaltet sie zurück auf Automatik (das Profil
+übernimmt wieder). Lief sie von Hand, wird der gesicherte Sollwert
+zurückgeschrieben. Wurde der Sollwert während des Termins von Hand geändert,
+bleibt diese Änderung erhalten. Gesicherte Zustände älterer Plugin-Versionen mit
+HCU-Party-Modus enden über die Rückkehr in den Automatikmodus.
+
+Weil das Plugin das Terminende selbst zurückstellt, gilt: Läuft das Plugin nicht
+(z. B. Container gestoppt), bleibt der Raum bis zum nächsten Plugin-Start auf der
+Termin-Temperatur; der gesicherte Zustand überlebt den Neustart und wird dann
+nachgeholt. Während des Termins fährt der Raum im manuellen Modus; in der
+Homematic IP App erscheint der Raum in dieser Zeit als manuell gestellt.
 
 Mit einem **Stichwort** lässt sich einschränken, welche Termine auslösen: nur
 Termine, deren Titel den Text enthält, Groß- und Kleinschreibung wird ignoriert.

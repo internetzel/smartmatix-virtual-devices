@@ -308,6 +308,13 @@ eine Durchreich-Regel zu, gewinnt die Regel mit festem Wert.
 Namen und externe Werte werden ohne Beachtung der Groß-/Kleinschreibung verglichen.
 Werte ohne passende Regel werden verworfen und protokolliert, das Gerät bleibt unverändert.
 
+Für virtuelle Thermostate steht zusätzlich **Solltemperatur der Heizgruppe im Raum**
+als Ziel einer eingehenden Zuordnungsregel zur Verfügung. Beim Eintreffen passender
+Daten löst das Plugin die Heizgruppe des zugeordneten Raums auf und setzt deren
+Solltemperatur. Dafür muss das Thermostat in der HCU aufgenommen und einem Raum mit
+genau einer Heizgruppe zugeordnet sein. Das Ziel ist virtuell und wird nicht als
+Geräte-Feature an die HCU gemeldet.
+
 ### Anlieferung
 
 Die Adresse des Endpunkts steht auf der Konfigurationsseite in einem
@@ -522,14 +529,49 @@ passende Anleitung ein.
 ### Was bei einem Termin geschieht
 
 Pro Gerät wird ein Attribut und ein Wert festgelegt, etwa
-`setPointTemperature` auf 24. Beginnt ein Termin, sichert das Plugin den
-bisherigen Wert und schreibt den eingestellten. Endet der Termin, wird der
-gesicherte Wert zurückgeschrieben.
+`setPointTemperature` auf 24. Für normale Geräteziele sichert das Plugin den
+bisherigen Wert und schreibt ihn nach Terminende zurück, sofern der Wert nicht
+zwischenzeitlich von Hand geändert wurde.
 
-**Ausnahme:** Wurde der Wert während des Termins von Hand geändert – über die
-Homematic IP App, ein Zentralenprogramm oder die Einstellungen –, bleibt diese
-Änderung bestehen. Das Plugin erkennt das daran, dass der aktuelle Wert nicht
-mehr dem entspricht, den es selbst gesetzt hat.
+Bei virtuellen Thermostaten kann stattdessen **Solltemperatur der Heizgruppe
+im Raum** gewählt werden. Das Plugin ermittelt die Heizgruppe über den Raum,
+dem das virtuelle Thermostat in der Homematic IP App zugeordnet ist. Dafür muss
+das virtuelle Gerät bereits in der HCU aufgenommen und einem Raum mit genau
+einer Heizgruppe zugeordnet sein. Das Plugin erkennt sein Thermostat im aktuellen
+HCU-Systemzustand an Plugin-ID und Plugin-Gerätekennung, nicht am Anzeigenamen.
+Fehlt diese Zuordnung oder ist sie
+mehrdeutig, wird der Kalendertermin nicht auf eine andere Gruppe umgeleitet.
+Für dieses Ziel setzt das Plugin zum Beginn des Termins (einschließlich Vorlauf)
+die Solltemperatur der Heizgruppe und stellt den vorherigen Zustand am Terminende
+wieder her. Der HCU-Party-Modus (`activatePartyMode`) wird bewusst nicht
+verwendet: Die HCU speichert dessen Endzeit hausweit im Funktionshome
+`INDOOR_CLIMATE` (`absenceType`/`absenceEndTime`), es gibt also immer nur **eine**
+Party-Endzeit fürs ganze Haus – die letzte gesetzte Endzeit galt für alle Räume,
+und Änderungen in der App übertrugen sich auf alle Räume. Über die Solltemperatur
+dagegen zählt jeder Raum unabhängig mit eigener Endzeit und eigenem Datum.
+
+Die Nachlaufzeit wird zur Endzeit addiert. Bei überlappenden oder
+aufeinanderfolgenden Terminen bleibt der Wert durchgehend gesetzt; es zählt der
+Termin mit dem spätesten Ende, ohne erneutes Schreiben. Jeder erfolgreiche Abruf
+gleicht unmittelbar ab: Neu erkannte Termine starten sofort, wenn der Abruf in
+ihr wirksames Fenster fällt (vom Beginn minus Vorlauf bis zum Ende plus
+Nachlauf), und ein entfallener Termin (gelöscht, verschoben oder gekürzt) wird
+direkt beim Abruf zurückgestellt, ohne auf den nächsten minütlichen Durchlauf zu
+warten. Ein fehlgeschlagener Kalenderabruf ändert dagegen nichts: Es wird weder
+geschaltet noch zurückgestellt, der letzte Zustand bleibt erhalten.
+
+Am Terminende stellt das Plugin den Zustand vor dem Termin wieder her: Lief die
+Heizgruppe zuvor im Automatikmodus, schaltet sie zurück auf Automatik (das Profil
+übernimmt wieder). Lief sie von Hand, wird der gesicherte Sollwert
+zurückgeschrieben. Wurde der Sollwert während des Termins von Hand geändert,
+bleibt diese Änderung erhalten. Gesicherte Zustände älterer Plugin-Versionen mit
+HCU-Party-Modus enden über die Rückkehr in den Automatikmodus.
+
+Weil das Plugin das Terminende selbst zurückstellt, gilt: Läuft das Plugin nicht
+(z. B. Container gestoppt), bleibt der Raum bis zum nächsten Plugin-Start auf der
+Termin-Temperatur; der gesicherte Zustand überlebt den Neustart und wird dann
+nachgeholt. Während des Termins fährt der Raum im manuellen Modus; in der
+Homematic IP App erscheint der Raum in dieser Zeit als manuell gestellt.
 
 Mit einem **Stichwort** lässt sich einschränken, welche Termine auslösen: nur
 Termine, deren Titel den Text enthält, Groß- und Kleinschreibung wird ignoriert.

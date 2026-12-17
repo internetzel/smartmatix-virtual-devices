@@ -112,6 +112,7 @@ class Plugin {
 
     // Kennung der laufenden Systemzustandsabfrage
     this._systemStateRequestId = null;
+    this._systemStateRetryTimer = null;
     this._hmipSystemState = null;
     this._pendingHmipRequests = new Map();
 
@@ -164,8 +165,8 @@ class Plugin {
       getConfig:  (deviceId) => mappings.getCalendar(deviceId),
       readValue:  (deviceId, target) => this._readAttribute(deviceId, target),
       writeValue: (deviceId, target, value) => this._writeAttribute(deviceId, target, value),
-      scheduleValue: (deviceId, target, value, endTime) =>
-        this._scheduleCalendarValue(deviceId, target, value, endTime),
+      captureState: (deviceId, target) => this._captureCalendarState(deviceId, target),
+      restoreValue: (deviceId, stored) => this._restoreCalendarValue(deviceId, stored),
       logger:     log,
     });
 
@@ -200,6 +201,8 @@ class Plugin {
     log.info('Plugin wird beendet...');
     this._stopping = true;
     this._clearReconnect();
+    this._clearSystemStateRetry();
+    this._clearPendingHmipRequests('Plugin beendet.');
     // Taegliche Terminuebersicht beenden
     if (this._digestTimer) {
       clearInterval(this._digestTimer);
@@ -244,6 +247,7 @@ class Plugin {
   _onOpen() {
     log.info('WebSocket verbunden.');
     this._reconnectDelay = RECONNECT_BASE_MS; // Reset nach Erfolg
+    this._clearSystemStateRetry();
 
     // Systemzustand anfordern, um die Kennungen der HCU den eigenen Geraeten
     // zuzuordnen. Erst danach lassen sich Umbenennungen aus der App zuordnen.
@@ -326,9 +330,42 @@ class Plugin {
     const r = reason ? reason.toString() : '>';
     log.warn(`WebSocket getrennt (Code: ${code}, Grund: ${r})`);
     this._hmipSystemState = null;
+    this._systemStateRequestId = null;
+    this._clearSystemStateRetry();
+    this._clearPendingHmipRequests('Verbindung zur HCU getrennt.');
 
     if (!this._stopping) {
       this._scheduleReconnect();
+    }
+  }
+
+  _clearSystemStateRetry() {
+    if (this._systemStateRetryTimer) {
+      clearTimeout(this._systemStateRetryTimer);
+      this._systemStateRetryTimer = null;
+    }
+  }
+
+  _scheduleSystemStateRetry() {
+    this._clearSystemStateRetry();
+    if (this._stopping || !this._ws || this._ws.readyState !== WebSocket.OPEN) return;
+    this._systemStateRetryTimer = setTimeout(() => {
+      this._systemStateRetryTimer = null;
+      if (this._stopping || !this._ws || this._ws.readyState !== WebSocket.OPEN) return;
+      log.info('Wiederhole Systemzustandsabfrage an der HCU...');
+      this._requestSystemState();
+    }, 5_000);
+    if (typeof this._systemStateRetryTimer.unref === 'function') {
+      this._systemStateRetryTimer.unref();
+    }
+  }
+
+  _clearPendingHmipRequests(reason) {
+    if (!this._pendingHmipRequests?.size) return;
+    for (const [id, pending] of this._pendingHmipRequests.entries()) {
+      clearTimeout(pending.timer);
+      this._pendingHmipRequests.delete(id);
+      pending.reject(new Error(reason));
     }
   }
 
@@ -1258,8 +1295,8 @@ class Plugin {
     if (!state) throw new Error('Kein aktueller HCU-Systemzustand für die Heizgruppenzuordnung verfügbar.');
 
     // Namen und gespeicherte HCU-IDs können sich nach Umbenennung oder Neuaufnahme unterscheiden.
-    const thermostats = Object.values(state.devices).filter((entry) =>
-      entry.type === 'PLUGIN_EXTERNAL' && entry.pluginDeviceType === 'THERMOSTAT'
+    const thermostats = Object.values(state.devices ?? {}).filter((entry) =>
+      entry?.type === 'PLUGIN_EXTERNAL' && entry.pluginDeviceType === 'THERMOSTAT'
       && entry.pluginId === this.pluginId && entry.pluginDeviceId === deviceId);
     if (thermostats.length !== 1) {
       throw new Error(thermostats.length === 0
@@ -1272,9 +1309,9 @@ class Plugin {
         .flatMap((channel) => Array.isArray(channel.groups) ? channel.groups : []));
     const groups = Object.values(state.groups ?? {});
     const roomIds = new Set([...groupIds].filter((id) =>
-      groups.some((group) => group.id === id && group.type === 'META')));
+      groups.some((group) => group?.id === id && group.type === 'META')));
     const matches = groups.filter((group) =>
-      group.type === 'HEATING'
+      group?.type === 'HEATING'
       && (groupIds.has(group.id) || roomIds.has(group.metaGroupId)));
 
     if (matches.length !== 1) {
@@ -1313,40 +1350,53 @@ class Plugin {
       });
   }
 
-  _activateHeatingPartyMode(deviceId, temperature, endTime) {
+  /**
+   * Sichert beim Beginn eines Kalendertermins den Modus der Heizgruppe, damit
+   * am Terminende der Zustand vor dem Termin wiederhergestellt werden kann.
+   * @param {string} deviceId
+   * @param {string} targetId
+   * @returns {object|undefined}
+   */
+  _captureCalendarState(deviceId, targetId) {
+    if (targetId !== mappings.HEATING_GROUP_TARGET) return undefined;
     const group = this._heatingGroupForDevice(deviceId);
-    if (!(endTime instanceof Date) || !Number.isFinite(endTime.getTime())) {
-      throw new Error('Ungültige Endzeit für den HCU-Party-Modus.');
-    }
+    return { controlMode: group?.controlMode ?? 'MANUAL' };
+  }
 
-    const apiEndTime = new Date(Math.ceil(endTime.getTime() / 60_000) * 60_000);
-    const previous = group.setPointTemperature;
+  /**
+   * Stellt den Zustand wieder her, den ein Raum vor dem Kalendertermin hatte.
+   *
+   * Stand der Plugin-Version mit HCU-Party-Modus (`managedByHcu`) endet der
+   * Party-Modus über die Rückkehr in den Automatikmodus. Lief die Heizgruppe
+   * zuvor automatisch, genügt das ebenfalls – das Profil übernimmt wieder.
+   * Lief sie zuvor von Hand, wird der gesicherte Sollwert zurückgeschrieben.
+   *
+   * @param {string} deviceId
+   * @param {object} stored – gesicherter Zustand des Schedulers
+   */
+  async _restoreCalendarValue(deviceId, stored) {
+    if (stored.target === mappings.HEATING_GROUP_TARGET
+      && (stored.managedByHcu === true || stored.controlMode === 'AUTOMATIC')) {
+      await this._setHeatingGroupControlMode(deviceId, 'AUTOMATIC');
+      return `${stored.target} zurueck auf AUTOMATIC.`;
+    }
+    await this._writeAttribute(deviceId, stored.target, stored.previous);
+  }
+
+  _setHeatingGroupControlMode(deviceId, controlMode) {
+    const group = this._heatingGroupForDevice(deviceId);
     return this._sendHeatingGroupRequest(
       group.id,
-      '/hmip/group/heating/activatePartyMode',
-      { temperature, endTime: this._formatHmipDateTime(apiEndTime) },
+      '/hmip/group/heating/setControlMode',
+      { controlMode },
       (currentGroup) => {
-        if (sameValue(currentGroup.setPointTemperature, previous)) {
-          currentGroup.setPointTemperature = temperature;
-        }
+        currentGroup.controlMode = controlMode;
       });
-  }
-
-  _formatHmipDateTime(date) {
-    const pad = (value) => String(value).padStart(2, '0');
-    return `${date.getFullYear()}_${pad(date.getMonth() + 1)}_${pad(date.getDate())} `
-      + `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  }
-
-  async _scheduleCalendarValue(deviceId, targetId, value, endTime) {
-    if (targetId !== mappings.HEATING_GROUP_TARGET) return null;
-    await this._activateHeatingPartyMode(deviceId, value, endTime);
-    return { managedByHcu: true };
   }
 
   _sendHeatingGroupRequest(groupId, path, body, applyResponse) {
     if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
-      throw new Error('Keine Verbindung zur HCU.');
+      return Promise.reject(new Error('Keine Verbindung zur HCU.'));
     }
 
     const id = uuidv4();
@@ -1514,9 +1564,6 @@ class Plugin {
         { error: result.error })] };
     }
 
-    // Direkt anwenden, damit ein bereits laufender Termin sofort greift
-    await this._calendar.tick();
-
     return { ok: true, count: result.count, status: this._calendar.status(deviceId) };
   }
 
@@ -1663,14 +1710,16 @@ class Plugin {
    * Mehrdeutige Namen werden übergangen und protokolliert.
    */
   _handleSystemResponse(message) {
-    const pending = this._pendingHmipRequests.get(message?.id);
+    const pending = this._pendingHmipRequests?.get(message?.id);
     if (pending) {
       clearTimeout(pending.timer);
       this._pendingHmipRequests.delete(message.id);
 
       const code = message?.body?.code;
       if (code !== 200) {
-        pending.reject(new Error(`ConnectAPI-Antwortcode ${code}`));
+        const errorCode = message?.body?.body?.errorCode;
+        const suffix = errorCode ? ` (${errorCode})` : '';
+        pending.reject(new Error(`ConnectAPI-Antwortcode ${code}${suffix}`));
         return;
       }
 
@@ -1681,19 +1730,25 @@ class Plugin {
     }
 
     if (message?.id !== this._systemStateRequestId) return;
+    this._systemStateRequestId = null;
 
     const code = message?.body?.code;
     if (code !== 200) {
-      log.warn(`Systemzustand nicht abrufbar (Code ${code}). `
+      const errorCode = message?.body?.body?.errorCode;
+      const suffix = errorCode ? ` (${errorCode})` : '';
+      log.warn(`Systemzustand nicht abrufbar (Code ${code}${suffix}). `
         + 'Heizgruppen und Umbenennungen aus der App koennen nicht zugeordnet werden.');
+      this._scheduleSystemStateRetry();
       return;
     }
 
     const remote = message?.body?.body?.devices;
     if (!remote || typeof remote !== 'object') {
       log.warn('HCU-Systemzustand ohne Geräteliste empfangen; keine Heizgruppenzuordnung möglich.');
+      this._scheduleSystemStateRetry();
       return;
     }
+    this._clearSystemStateRetry();
     this._hmipSystemState = message.body.body;
 
     const own = devices.getAll().filter((d) => !d.hcuDeviceId);
@@ -1723,6 +1778,10 @@ class Plugin {
       log.info(`${offen} Geraet(e) ohne HCU-Kennung. Umbenennungen in der App `
         + 'werden fuer sie erst nach einer eindeutigen Zuordnung uebernommen.');
     }
+
+    this._calendar?.applyAll?.().catch((err) => {
+      log.error('Kalender-Nachfuehrung nach HCU-Systemzustand fehlgeschlagen:', err.message);
+    });
   }
 
   /**
@@ -1760,7 +1819,7 @@ class Plugin {
       }
 
       if (event?.pushEventType === 'DEVICE_REMOVED') {
-        if (event.id && this._hmipSystemState) delete this._hmipSystemState.devices[event.id];
+        if (event.id && this._hmipSystemState?.devices) delete this._hmipSystemState.devices[event.id];
         continue;
       }
 
@@ -1881,7 +1940,8 @@ class Plugin {
 
     for (const update of groupUpdates) {
       const current = this._readAttribute(deviceId, update.target);
-      if (sameValue(current, update.value)) continue;
+      const group = this._hmipSystemState ? this._heatingGroupForDevice(deviceId) : null;
+      if (sameValue(current, update.value) && (!group || group.controlMode === 'MANUAL')) continue;
       await this._writeAttribute(deviceId, update.target, update.value);
       changedGroups.push(update);
     }

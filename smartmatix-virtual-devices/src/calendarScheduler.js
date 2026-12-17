@@ -8,11 +8,12 @@
  *   1. Einmal täglich zur eingestellten Uhrzeit wird der Kalender abgerufen und
  *      die Termine des Tages abgelegt. Zusätzlich lässt sich der Abruf von Hand
  *      auslösen.
- *   2. Jede Minute wird geprüft, ob ein Termin beginnt oder endet.
+ *   2. Jede Minute wird geprüft, ob ein Termin beginnt oder endet; nach einem
+ *      erfolgreichen Abruf wird direkt abgeglichen.
  *   3. Beim Beginn wird der bisherige Wert gesichert und der eingestellte Wert
  *      geschrieben.
- *   4. Beim Ende wird der gesicherte Zustand wiederhergestellt – aber nur, wenn
- *      in der Zwischenzeit niemand von Hand eingegriffen hat.
+ *   4. Beim Ende wird der gesicherte Wert zurückgeschrieben – aber nur, wenn in
+ *      der Zwischenzeit niemand von Hand eingegriffen hat.
  *
  * ==================
  */
@@ -41,15 +42,19 @@ const STATE_FILE = path.join(DATA_DIR, 'calendar-state.json');
 let stateCache   = null;
 let stateMtimeMs = 0;
 
+function cloneState(state) {
+  return structuredClone({ version: STATE_VERSION, devices: state?.devices ?? {} });
+}
+
 function loadState() {
   try {
     const mtimeMs = fs.statSync(STATE_FILE).mtimeMs;
-    if (stateCache && mtimeMs === stateMtimeMs) return stateCache;
+    if (stateCache && mtimeMs === stateMtimeMs) return cloneState(stateCache);
 
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    stateCache   = { version: STATE_VERSION, devices: parsed?.devices ?? {} };
+    stateCache   = cloneState(parsed);
     stateMtimeMs = mtimeMs;
-    return stateCache;
+    return cloneState(stateCache);
   } catch (err) {
     if (err.code !== 'ENOENT') log.warn('calendar-state.json nicht lesbar:', err.message);
     stateCache = null;
@@ -61,9 +66,10 @@ function loadState() {
 /** Schreibt den Zustand. */
 function saveState(state) {
   try {
+    const snapshot = cloneState(state);
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
-    stateCache   = state;
+    fs.writeFileSync(STATE_FILE, JSON.stringify(snapshot, null, 2), 'utf8');
+    stateCache   = snapshot;
     stateMtimeMs = fs.statSync(STATE_FILE).mtimeMs;
     return true;
   } catch (err) {
@@ -132,7 +138,12 @@ function sameValue(a, b) {
  * @param {function} options.getConfig      (deviceId) => Kalendereinstellungen
  * @param {function} options.readValue      (deviceId, target) => aktueller Wert
  * @param {function} options.writeValue     (deviceId, target, value) => void | Promise<void>
- * @param {function} [options.scheduleValue] (deviceId, target, value, endTime) => object
+ * @param {function} [options.captureState] (deviceId, target) => object | undefined
+ *                                           Zusatzfelder (z. B. der vorherige Modus),
+ *                                           die beim Beginn mit gesichert werden.
+ * @param {function} [options.restoreValue] (deviceId, stored) => void | Promise<void>
+ *                                           Stellt den gesicherten Zustand wieder her,
+ *                                           statt nur den Wert zurückzuschreiben.
  * @param {function} [options.loadState] () => object
  * @param {function} [options.saveState] (state) => void
  * @param {object}   [options.logger]
@@ -142,7 +153,8 @@ function create({
   getConfig,
   readValue,
   writeValue,
-  scheduleValue,
+  captureState,
+  restoreValue,
   loadState: readState = loadState,
   saveState: writeStateToStore = saveState,
   logger,
@@ -151,7 +163,8 @@ function create({
     if (typeof fn !== 'function') throw new Error(`[calendarScheduler] ${name} ist erforderlich.`);
   }
   for (const [name, fn] of Object.entries({
-    scheduleValue,
+    captureState,
+    restoreValue,
     loadState: readState,
     saveState: writeStateToStore,
   })) {
@@ -162,41 +175,61 @@ function create({
 
   const out = logger ?? log;
 
-  // deviceId > { events: [...], fetchedAt, error, partyAttemptKey? }
+  // deviceId > { events: [...], fetchedAt, error }
   const cache = new Map();
 
   let ticker      = null;
   let lastFetchDay = null;
   let lastFetchAt  = null;
+  // Serialisiert Zustandszugriffe, wenn ein Abruf von Hand und ein Tick
+  // gleichzeitig laufen.
   let pendingUpdate = Promise.resolve();
+
+  function applyAndSaveDevice(deviceId, now = new Date()) {
+    const effectiveNow = now ?? new Date();
+    pendingUpdate = pendingUpdate.then(async () => {
+      try {
+        const state = readState();
+        const before = JSON.stringify(state.devices);
+        await applyDevice(deviceId, effectiveNow, state);
+        if (JSON.stringify(state.devices) !== before) writeStateToStore(state);
+      } catch (err) {
+        out.error(`Kalender: Fehler bei "${deviceId}":`, err.message);
+      }
+    });
+    return pendingUpdate;
+  }
 
   // Abruf
 
   /**
-   * Ruft den Kalender eines Geräts ab und legt die Termine des Zeitfensters ab.
+   * Ruft den Kalender eines Geräts ab, legt die Termine des Zeitfensters ab und
+   * gleicht das Gerät direkt ab.
    *
    * @param   {string} deviceId
-   * @param   {Date} [now] – Zeitpunkt für den Abgleich eines laufenden Party-Modus
+   * @param   {Date} [now] – Zeitpunkt für den Abgleich
    * @returns {Promise<{ ok: boolean, count?: number, error?: string }>}
    */
-  async function refreshDevice(deviceId, now) {
+  async function refreshDevice(deviceId, now = new Date()) {
+    const effectiveNow = now ?? new Date();
     const config = getConfig(deviceId);
     if (!config?.enabled || !config.url) {
       cache.delete(deviceId);
+      await applyAndSaveDevice(deviceId, effectiveNow);
       return { ok: false, error: 'Kein Kalender eingerichtet' };
     }
 
     // Das Fenster beginnt um den moeglichen Vorlauf frueher, damit ein Termin,
     // dessen Vorlauf bereits laeuft, beim Abruf noch gefunden wird.
-    const from = new Date(Date.now() - MAX_LEAD_HOURS * 3600_000);
-    const to   = new Date(Date.now() + LOOKAHEAD_DAYS * 86_400_000);
+    const from = new Date(effectiveNow.getTime() - MAX_LEAD_HOURS * 3600_000);
+    const to   = new Date(effectiveNow.getTime() + LOOKAHEAD_DAYS * 86_400_000);
 
     const result = await calendar.loadEvents(config.url, from, to);
 
     if (!result.ok) {
       cache.set(deviceId, { events: [], fetchedAt: Date.now(), error: result.error });
       out.warn(`Kalender fuer "${deviceId}" nicht abrufbar: ${result.error}`);
-      
+
       return { ok: false, error: result.error };
     }
 
@@ -205,17 +238,19 @@ function create({
     cache.set(deviceId, { events: matching, fetchedAt: Date.now(), error: null });
     out.info(`Kalender fuer "${deviceId}": ${matching.length} passende(r) Termin(e) `
       + `von ${result.events.length} im Zeitfenster.`);
-    await applyAndSaveDevice(deviceId, now, true);
+    await applyAndSaveDevice(deviceId, effectiveNow);
 
     return { ok: true, count: matching.length, total: result.events.length };
   }
 
   /**
-   * Ruft die Kalender aller Geräte ab, die den Kalendermodus nutzen.
-   * @param {Date} [now] – Zeitpunkt für den Abgleich laufender Party-Modi
+   * Ruft die Kalender aller Geräte ab, die den Kalendermodus nutzen, und gleicht
+   * die Geräte direkt ab.
+   * @param {Date} [now] – Zeitpunkt für den Abgleich
    * @returns {Promise<number>} Anzahl erfolgreicher Abrufe
    */
-  async function refreshAll(now) {
+  async function refreshAll(now = new Date()) {
+    const effectiveNow = now ?? new Date();
     // Mehrere Geräte teilen sich häufig einen Kalender. Jede Adresse wird
     // deshalb nur einmal geladen und das Ergebnis an alle Geräte verteilt, die sie verwenden.
     const byUrl = new Map();
@@ -227,8 +262,8 @@ function create({
       byUrl.get(config.url).push(device.deviceId);
     }
 
-    const from = new Date(Date.now() - MAX_LEAD_HOURS * 3600_000);
-    const to   = new Date(Date.now() + LOOKAHEAD_DAYS * 86_400_000);
+    const from = new Date(effectiveNow.getTime() - MAX_LEAD_HOURS * 3600_000);
+    const to   = new Date(effectiveNow.getTime() + LOOKAHEAD_DAYS * 86_400_000);
     let done = 0;
 
     for (const [url, deviceIds] of byUrl) {
@@ -246,7 +281,7 @@ function create({
         const config   = getConfig(deviceId);
         const matching = result.events.filter((e) => matchesKeyword(e.summary, config.keyword));
         cache.set(deviceId, { events: matching, fetchedAt: Date.now(), error: null });
-        await applyAndSaveDevice(deviceId, now, true);
+        await applyAndSaveDevice(deviceId, effectiveNow);
         done++;
       }
 
@@ -261,29 +296,6 @@ function create({
     return done;
   }
 
-  /**
-   * Serialisiert Abruf und Tick, damit beide nicht denselben Termin gleichzeitig starten.
-   * @param {string} deviceId
-   * @param {Date} [now]
-   * @param {boolean} [afterRefresh]
-   */
-  function applyAndSaveDevice(deviceId, now, afterRefresh = false) {
-    pendingUpdate = pendingUpdate.then(async () => {
-      try {
-        const state = readState();
-        const before = JSON.stringify(state.devices);
-        try {
-          await applyDevice(deviceId, now ?? new Date(), state, afterRefresh);
-        } finally {
-          if (JSON.stringify(state.devices) !== before) writeStateToStore(state);
-        }
-      } catch (err) {
-        out.error(`Kalender: Fehler bei "${deviceId}"${afterRefresh ? ' nach Abruf' : ''}:`, err.message);
-      }
-    });
-    return pendingUpdate;
-  }
-
   // ---------------------------------------------------------------------------
   //  Auswertung
   // ---------------------------------------------------------------------------
@@ -293,78 +305,53 @@ function create({
    * @param {string} deviceId
    * @param {Date}   now
    * @param {object} state – gemeinsamer Zustand, wird verändert
-   * @param {boolean} [afterRefresh] – nur Party-Modus nach erfolgreichem Abruf abgleichen
    */
-  async function applyDevice(deviceId, now, state, afterRefresh = false) {
+  async function applyDevice(deviceId, now = new Date(), state) {
+    const effectiveNow = now ?? new Date();
     const config = getConfig(deviceId);
-    if (!config?.enabled || !config.target) return;
-
-    const entry  = cache.get(deviceId);
-    if (afterRefresh && entry?.error !== null) return;
-    const events = entry?.events ?? [];
     const stored = state.devices[deviceId] ?? null;
-    if (afterRefresh && stored && (!stored.managedByHcu || stored.target !== config.target)) return;
+
+    if (!config?.enabled || !config.target) {
+      if (stored) await restore(deviceId, stored, state);
+      return;
+    }
+
+    const entry = cache.get(deviceId);
+    // Ohne ersten gueltigen Abruf oder bei einem Abruffehler nichts veraendern,
+    // damit ein laufender Zustand nicht vorzeitig zurueckgesetzt wird.
+    if (!entry || entry.error) return;
+    const events = entry.events ?? [];
 
     // Vor- und Nachlauf verschieben die wirksamen Grenzen eines Termins. Bei
-    // überlappenden Terminen zählt der mit dem spätesten Ende, damit der Beginn
-    // eines später endenden Termins (z. B. durch den Vorlauf) erkannt wird.
+    // überlappenden Terminen zählt der mit dem spätesten Ende.
     const { lead, trail } = offsets(config);
     const active = events
-      .filter((e) => e.start.getTime() - lead <= now.getTime() && e.end.getTime() + trail > now.getTime())
+      .filter((e) => e.start.getTime() - lead <= effectiveNow.getTime()
+        && e.end.getTime() + trail > effectiveNow.getTime())
       .reduce((best, e) => (!best || e.end.getTime() > best.end.getTime() ? e : best), null);
 
-    // Ein Termin läuft gerade
-    if (active) {
-      const key = `${active.uid}|${active.start.getTime()}`;
-      const sameEvent = stored?.eventKey === key;
-      if (!afterRefresh && (sameEvent || entry.partyAttemptKey === key)) return;
-      const endTime = new Date(Math.ceil((active.end.getTime() + trail) / 60_000) * 60_000);
+    // Kein wirksamer Termin: gesicherten Zustand wiederherstellen
+    if (!active) {
+      if (stored) await restore(deviceId, stored, state);
+      return;
+    }
 
-      // Die HCU kennt nur die bereits bestätigte Endzeit, nicht den aktualisierten Kalender.
-      const partyRunning = stored?.managedByHcu === true && stored.target === config.target
-        && stored.endsAt > now.getTime();
+    const key = `${active.uid}|${active.start.getTime()}`;
+    const endTime = active.end.getTime() + trail;
+    let currentStored = stored;
 
-      if (partyRunning) {
-        // Beim Start eines überlappenden Termins nur verlängern; Änderungen am selben Termin
-        // werden ausschließlich nach erfolgreichem Kalenderabruf abgeglichen.
-        const changeEnd = afterRefresh
-          ? endTime.getTime() !== stored.endsAt
-          : endTime.getTime() > stored.endsAt;
-        if (changeEnd) {
-          entry.partyAttemptKey = key;
-          const schedule = await scheduleValue?.(deviceId, config.target, config.value, endTime);
-          if (!schedule?.managedByHcu) throw new Error('Anpassung des HCU-Party-Modus nicht bestätigt.');
-          const verb = endTime.getTime() > stored.endsAt ? 'verlängert' : 'verkürzt';
-          stored.endsAt = endTime.getTime();
-          stored.applied = config.value;
-          out.info(`Kalender: "${active.summary}" > ${deviceId} HCU-Party-Modus ${verb} bis ${endTime.toISOString()}.`);
-        }
-        if (!sameEvent) {
-          stored.eventKey = key;
-          stored.summary  = active.summary;
-          out.info(`Kalender: "${active.summary}" gestartet > ${deviceId} im laufenden HCU-Party-Modus `
-            + `bis ${new Date(stored.endsAt).toISOString()}.`);
-        }
-        return;
-      }
+    // Ziel zwischenzeitlich umkonfiguriert: erst zurückstellen und direkt mit
+    // dem neuen Ziel neu starten.
+    if (currentStored && currentStored.target !== config.target) {
+      await restore(deviceId, currentStored, state);
+      currentStored = state.devices[deviceId] ?? null;
+    }
 
-      // Anderer Termin lief noch: erst dessen Wert zurückspielen
-      if (stored && !afterRefresh) await restore(deviceId, stored, state);
-
-      // Auch bei Ablehnung erst beim nächsten Abruf erneut versuchen, nicht bei jedem Tick.
-      entry.partyAttemptKey = key;
-      const schedule = scheduleValue
-        ? await scheduleValue(deviceId, config.target, config.value, endTime)
-        : null;
-      const managedByHcu = schedule?.managedByHcu === true;
-      if (afterRefresh && !managedByHcu) {
-        if (stored?.managedByHcu) throw new Error('Aktivierung des HCU-Party-Modus nicht bestätigt.');
-        delete entry.partyAttemptKey;
-        return;
-      }
-      if (!managedByHcu) delete entry.partyAttemptKey;
-      const previous = managedByHcu ? null : readValue(deviceId, config.target);
-      if (!managedByHcu) await writeValue(deviceId, config.target, config.value);
+    // Kein Termin lief: bisherigen Wert sichern und den eingestellten schreiben
+    if (!currentStored) {
+      const previous = readValue(deviceId, config.target);
+      const captured = captureState?.(deviceId, config.target);
+      await writeValue(deviceId, config.target, config.value);
 
       state.devices[deviceId] = {
         eventKey:  key,
@@ -372,36 +359,30 @@ function create({
         target:    config.target,
         previous,
         applied:   config.value,
-        managedByHcu,
         startedAt: Date.now(),
-        endsAt:    endTime.getTime(),
+        endsAt:    endTime,
+        ...captured,
       };
 
-      const detail = managedByHcu
-        ? `${config.target} = ${config.value} bis ${endTime.toISOString()} (HCU-Party-Modus).`
-        : `${config.target} = ${config.value} (vorher ${previous}).`;
-      out.info(`Kalender: "${active.summary}" gestartet > ${deviceId} ${detail}`);
+      out.info(`Kalender: "${active.summary}" gestartet > ${deviceId} `
+        + `${config.target} = ${config.value} (vorher ${previous}).`);
       return;
     }
 
-    // Die HCU beendet den Party-Modus selbst. Ohne wirksamen Termin nur beim Abruf verkürzen.
-    if (stored?.managedByHcu && stored.endsAt > now.getTime()) {
-      if (afterRefresh) {
-        // Eine Minute Reserve, damit die Endzeit bei Ankunft des Befehls noch in der Zukunft liegt.
-        const endTime = new Date(Math.ceil((now.getTime() + 60_000) / 60_000) * 60_000);
-        if (endTime.getTime() < stored.endsAt) {
-          const schedule = await scheduleValue?.(deviceId, stored.target, stored.applied, endTime);
-          if (!schedule?.managedByHcu) throw new Error('Vorzeitiges Ende des HCU-Party-Modus nicht bestätigt.');
-          stored.endsAt = endTime.getTime();
-          out.info(`Kalender: Kein wirksamer Termin fuer "${deviceId}"; `
-            + `HCU-Party-Modus endet vorzeitig bis ${endTime.toISOString()}.`);
-        }
-      }
-      return;
+    // Wert nur nachziehen, wenn zwischenzeitlich niemand von Hand eingegriffen hat.
+    const current = readValue(deviceId, config.target);
+    if (sameValue(current, currentStored.applied) && !sameValue(current, config.value)) {
+      await writeValue(deviceId, config.target, config.value);
+      currentStored.applied = config.value;
+      out.info(`Kalender: "${active.summary}" > ${deviceId} ${config.target} `
+        + `auf ${config.value} angepasst.`);
     }
 
-    // Kein Termin oder Party-Modus läuft mehr, aber es war einer aktiv
-    if (stored) await restore(deviceId, stored, state);
+    // Termin läuft bereits: Buchhaltung an den jetzt wirksamen Termin anpassen
+    // (überlappende Termine, verlängerte oder verkürzte Enden, Nachlauf).
+    currentStored.eventKey = key;
+    currentStored.summary  = active.summary;
+    currentStored.endsAt   = endTime;
   }
 
   /**
@@ -411,30 +392,37 @@ function create({
    * @param {object} state
    */
   async function restore(deviceId, stored, state) {
-    if (stored.managedByHcu) {
-      out.info(`Kalender: "${stored.summary}" beendet > ${deviceId}; `
-        + 'der HCU-Party-Modus endet selbststaendig.');
+    const current = readValue(deviceId, stored.target);
+
+    if (!sameValue(current, stored.applied)) {
+      out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} bleibt auf ${current}, `
+        + 'weil der Wert zwischenzeitlich geaendert wurde.');
+    } else if (restoreValue) {
+      const detail = await restoreValue(deviceId, stored);
+      out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} `
+        + (detail || `${stored.target} zurueck auf ${stored.previous}.`));
     } else {
-      const current = readValue(deviceId, stored.target);
-      if (!sameValue(current, stored.applied)) {
-        out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} bleibt auf ${current}, `
-          + 'weil der Wert zwischenzeitlich geaendert wurde.');
-      } else {
-        await writeValue(deviceId, stored.target, stored.previous);
-        out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} `
-          + `${stored.target} zurueck auf ${stored.previous}.`);
-      }
+      await writeValue(deviceId, stored.target, stored.previous);
+      out.info(`Kalender: "${stored.summary}" beendet > ${deviceId} `
+        + `${stored.target} zurueck auf ${stored.previous}.`);
     }
 
     delete state.devices[deviceId];
+  }
+
+  async function applyAll(now = new Date()) {
+    const effectiveNow = now ?? new Date();
+    for (const device of getDevices()) {
+      await applyAndSaveDevice(device.deviceId, effectiveNow);
+    }
   }
 
   /**
    * Ein Durchlauf: Abruf falls fällig, dann alle Geräte prüfen.
    * @param {Date} [now]
    */
-  async function tick(now) {
-    const tickTime = now ?? new Date();
+  async function tick(now = new Date()) {
+    const effectiveNow = now ?? new Date();
     const config0 = getDevices()
       .map((d) => getConfig(d.deviceId))
       .find((c) => c?.enabled);
@@ -444,22 +432,20 @@ function create({
 
     if (every >= 24) {
       // Einmal taeglich zur eingestellten Stunde
-      const dayKey = tickTime.toDateString();
-      if (lastFetchDay !== dayKey && tickTime.getHours() >= hour) {
+      const dayKey = effectiveNow.toDateString();
+      if (lastFetchDay !== dayKey && effectiveNow.getHours() >= hour) {
         lastFetchDay = dayKey;
         out.info('Kalender: taeglicher Abruf.');
-        await refreshAll(now);
+        await refreshAll(effectiveNow);
       }
-    } else if (lastFetchAt === null || tickTime.getTime() - lastFetchAt >= every * 3600_000) {
+    } else if (lastFetchAt === null || effectiveNow.getTime() - lastFetchAt >= every * 3600_000) {
       // Im eingestellten Abstand
-      lastFetchAt = tickTime.getTime();
+      lastFetchAt = effectiveNow.getTime();
       out.info(`Kalender: Abruf im ${every}-Stunden-Takt.`);
-      await refreshAll(now);
+      await refreshAll(effectiveNow);
     }
 
-    for (const device of getDevices()) {
-      await applyAndSaveDevice(device.deviceId, now);
-    }
+    await applyAll(effectiveNow);
   }
 
   // ---------------------------------------------------------------------------
@@ -473,7 +459,7 @@ function create({
     // Beim Start einmal abrufen, damit sofort korrekt geschaltet wird
     lastFetchDay = new Date().toDateString();
     lastFetchAt  = Date.now();
-    refreshAll().then(() => tick()).catch((err) =>
+    refreshAll().then(() => applyAll()).catch((err) =>
       out.error('Kalender: Erstabruf fehlgeschlagen:', err.message));
 
     ticker = setInterval(() => {
@@ -494,7 +480,7 @@ function create({
 
   /** Entfernt gespeicherte Zustände von Geräten, die es nicht mehr gibt. */
   function prune(existingDeviceIds = []) {
-    const state = loadState();
+    const state = readState();
     const keep  = new Set(existingDeviceIds);
     let removed = 0;
 
@@ -505,7 +491,7 @@ function create({
       removed++;
     }
 
-    if (removed > 0) saveState(state);
+    if (removed > 0) writeStateToStore(state);
     return removed;
   }
 
@@ -552,7 +538,7 @@ function create({
   /** Aktueller Stand für die Oberfläche. */
   function status(deviceId) {
     const entry  = cache.get(deviceId);
-    const state  = loadState();
+    const state  = readState();
     const active = state.devices[deviceId] ?? null;
 
     return {
@@ -574,7 +560,7 @@ function create({
     };
   }
 
-  return { start, stop, tick, refreshDevice, refreshAll, prune, status, todaysEvents };
+  return { start, stop, tick, applyAll, refreshDevice, refreshAll, prune, status, todaysEvents };
 }
 
 module.exports = { create, matchesKeyword, STATE_FILE };
