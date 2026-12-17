@@ -206,36 +206,6 @@ test('calendar capture and restore address the owned thermostat by plugin device
   assert.equal(requests.length, 1);
 });
 
-test('calendar restore ends a legacy HCU Party Mode via the automatic mode', async (t) => {
-  const group = { id: 'heating-group', type: 'HEATING', metaGroupId: 'room', setPointTemperature: 21, controlMode: 'MANUAL' };
-  const remote = {
-    id: 'hcu-id', type: 'PLUGIN_EXTERNAL', pluginId: 'test.plugin',
-    pluginDeviceType: 'THERMOSTAT', pluginDeviceId: 'virtual-thermostat',
-    functionalChannels: { '0': { groups: ['room'] } },
-  };
-  t.mock.method(fakeDevices, 'getById', () => ({ deviceId: remote.pluginDeviceId }));
-  const plugin = Object.create(Plugin.prototype);
-  plugin.pluginId = 'test.plugin';
-  plugin._ws = { readyState: WebSocket.OPEN };
-  plugin._pendingHmipRequests = new Map();
-  plugin._hmipSystemState = {
-    devices: { [remote.id]: remote },
-    groups: { room: { id: 'room', type: 'META' }, [group.id]: group },
-  };
-  const requests = [];
-  plugin._send = (request) => requests.push(request);
-
-  // Entries of older plugin versions have no previous setpoint; the HCU
-  // Party Mode ends by returning the group to its profile.
-  const restore = plugin._restoreCalendarValue('virtual-thermostat',
-    { target: HEATING_GROUP_TARGET, managedByHcu: true, previous: null, applied: 21 });
-  assert.equal(requests[0].body.path, '/hmip/group/heating/setControlMode');
-  assert.deepEqual(requests[0].body.body, { controlMode: 'AUTOMATIC', groupId: group.id });
-  plugin._handleSystemResponse({ id: requests[0].id, body: { code: 200 } });
-  await restore;
-  assert.equal(group.controlMode, 'AUTOMATIC');
-});
-
 test('calendar capture refuses an unavailable snapshot, ambiguous thermostat, or removed thermostat', async () => {
   const plugin = Object.create(Plugin.prototype);
   plugin.pluginId = 'test.plugin';

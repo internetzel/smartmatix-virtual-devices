@@ -1366,17 +1366,16 @@ class Plugin {
   /**
    * Stellt den Zustand wieder her, den ein Raum vor dem Kalendertermin hatte.
    *
-   * Stand der Plugin-Version mit HCU-Party-Modus (`managedByHcu`) endet der
-   * Party-Modus über die Rückkehr in den Automatikmodus. Lief die Heizgruppe
-   * zuvor automatisch, genügt das ebenfalls – das Profil übernimmt wieder.
-   * Lief sie zuvor von Hand, wird der gesicherte Sollwert zurückgeschrieben.
+   * Lief die Heizgruppe zuvor automatisch, genügt die Rückkehr in den
+   * Automatikmodus – das Profil übernimmt wieder. Lief sie zuvor von Hand,
+   * wird der gesicherte Sollwert zurückgeschrieben.
    *
    * @param {string} deviceId
    * @param {object} stored – gesicherter Zustand des Schedulers
    */
   async _restoreCalendarValue(deviceId, stored) {
     if (stored.target === mappings.HEATING_GROUP_TARGET
-      && (stored.managedByHcu === true || stored.controlMode === 'AUTOMATIC')) {
+      && stored.controlMode === 'AUTOMATIC') {
       await this._setHeatingGroupControlMode(deviceId, 'AUTOMATIC');
       return `${stored.target} zurueck auf AUTOMATIC.`;
     }

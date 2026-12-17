@@ -564,8 +564,7 @@ Am Terminende stellt das Plugin den Zustand vor dem Termin wieder her: Lief die
 Heizgruppe zuvor im Automatikmodus, schaltet sie zurück auf Automatik (das Profil
 übernimmt wieder). Lief sie von Hand, wird der gesicherte Sollwert
 zurückgeschrieben. Wurde der Sollwert während des Termins von Hand geändert,
-bleibt diese Änderung erhalten. Gesicherte Zustände älterer Plugin-Versionen mit
-HCU-Party-Modus enden über die Rückkehr in den Automatikmodus.
+bleibt diese Änderung erhalten.
 
 Weil das Plugin das Terminende selbst zurückstellt, gilt: Läuft das Plugin nicht
 (z. B. Container gestoppt), bleibt der Raum bis zum nächsten Plugin-Start auf der
