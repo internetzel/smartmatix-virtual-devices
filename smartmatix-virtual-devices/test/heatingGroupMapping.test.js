@@ -139,13 +139,21 @@ test('setting a group temperature uses the ConnectAPI setpoint command', async (
   plugin._send = (request) => requests.push(request);
 
   const response = plugin._setHeatingGroupTemperatureForGroup(group.id, 21);
-  assert.equal(requests[0].body.path, '/hmip/group/heating/setSetPointTemperature');
+  assert.equal(requests[0].body.path, '/hmip/group/heating/setControlMode');
   assert.deepEqual(requests[0].body.body, {
-    setPointTemperature: 21,
+    controlMode: 'MANUAL',
     groupId: group.id,
   });
 
   plugin._handleSystemResponse({ id: requests[0].id, body: { code: 200 } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests[1].body.path, '/hmip/group/heating/setSetPointTemperature');
+  assert.deepEqual(requests[1].body.body, {
+    setPointTemperature: 21,
+    groupId: group.id,
+  });
+
+  plugin._handleSystemResponse({ id: requests[1].id, body: { code: 200 } });
   await response;
   assert.equal(group.setPointTemperature, 21);
   assert.equal(group.controlMode, 'MANUAL');
@@ -187,9 +195,12 @@ test('calendar capture and restore address the owned thermostat by plugin device
   assert.equal(plugin._captureCalendarState(remote.pluginDeviceId,
     'setPointTemperature.setPointTemperature'), undefined);
 
-  // The room ran automatically before the meeting: return it to AUTOMATIC
+  // The room ran automatically before the meeting: re-seed the manual setpoint
+  // with the previous value, then return to AUTOMATIC
   const restore = plugin._restoreCalendarValue(remote.pluginDeviceId,
     { target: HEATING_GROUP_TARGET, controlMode: 'AUTOMATIC', previous: 18, applied: 21 });
+  assert.deepEqual(writes, [[remote.pluginDeviceId, HEATING_GROUP_TARGET, 18]]);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(requests[0].body.path, '/hmip/group/heating/setControlMode');
   assert.deepEqual(requests[0].body.body, {
     controlMode: 'AUTOMATIC',
@@ -197,12 +208,15 @@ test('calendar capture and restore address the owned thermostat by plugin device
   });
   plugin._handleSystemResponse({ id: requests[0].id, body: { code: 200 } });
   await restore;
-  assert.deepEqual(writes, []);
+  assert.equal(requests.length, 1);
 
   // The room ran manually before the meeting: write the previous setpoint back
   await plugin._restoreCalendarValue(remote.pluginDeviceId,
     { target: HEATING_GROUP_TARGET, controlMode: 'MANUAL', previous: 18, applied: 21 });
-  assert.deepEqual(writes, [[remote.pluginDeviceId, HEATING_GROUP_TARGET, 18]]);
+  assert.deepEqual(writes, [
+    [remote.pluginDeviceId, HEATING_GROUP_TARGET, 18],
+    [remote.pluginDeviceId, HEATING_GROUP_TARGET, 18],
+  ]);
   assert.equal(requests.length, 1);
 });
 
@@ -932,20 +946,35 @@ test('plugin hardens HCU request lifecycle, state retry, DEVICE_REMOVED, and AUT
   const openSent = [];
   plugin._ws = { readyState: WebSocket.OPEN };
   plugin._send = (msg) => openSent.push(msg);
+  // During the meeting the group runs in MANUAL (set at activation time)
+  plugin._hmipSystemState.groups[groupId].controlMode = 'MANUAL';
   const restoreDetailPromise = plugin._restoreCalendarValue(deviceId, {
     target: HEATING_GROUP_TARGET,
     previous: 18,
     controlMode: 'AUTOMATIC',
   });
-  assert.equal(openSent[0].body.path, '/hmip/group/heating/setControlMode');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(openSent[0].body.path, '/hmip/group/heating/setSetPointTemperature');
+  assert.deepEqual(openSent[0].body.body, {
+    setPointTemperature: 18,
+    groupId,
+  });
   plugin._handleSystemResponse({ id: openSent[0].id, body: { code: 200 } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(openSent[1].body.path, '/hmip/group/heating/setControlMode');
+  assert.deepEqual(openSent[1].body.body, {
+    controlMode: 'AUTOMATIC',
+    groupId,
+  });
+  plugin._handleSystemResponse({ id: openSent[1].id, body: { code: 200 } });
   const restoreDetail = await restoreDetailPromise;
   assert.equal(restoreDetail, `${HEATING_GROUP_TARGET} zurueck auf AUTOMATIC.`);
   assert.equal(plugin._hmipSystemState.groups[groupId].controlMode, 'AUTOMATIC');
+  assert.equal(plugin._hmipSystemState.groups[groupId].setPointTemperature, 18);
 
   const errReq = plugin._setHeatingGroupControlMode(deviceId, 'AUTOMATIC');
   plugin._handleSystemResponse({
-    id: openSent[1].id,
+    id: openSent[2].id,
     body: { code: 400, body: { errorCode: 'INVALID_NUMBER_PARAMETER_VALUE' } },
   });
   await assert.rejects(errReq, /ConnectAPI-Antwortcode 400 \(INVALID_NUMBER_PARAMETER_VALUE\)/);
@@ -1031,12 +1060,15 @@ test('plugin hardens HCU request lifecycle, state retry, DEVICE_REMOVED, and AUT
 
     const first = await plugin._applyIncomingData(deviceId, { temperature: 'set' });
     assert.equal(first.applied.length, 1);
-    assert.equal(sentTempCalls.length, 1, 'Writes 21 even though setpoint is 21 because mode is AUTOMATIC');
+    assert.equal(sentTempCalls.length, 2,
+      'Writes 21 and switches the mode to MANUAL, although the setpoint is already 21');
+    assert.equal(sentTempCalls[0].body.path, '/hmip/group/heating/setControlMode');
+    assert.equal(sentTempCalls[1].body.path, '/hmip/group/heating/setSetPointTemperature');
     assert.equal(plugin._hmipSystemState.groups[groupId].controlMode, 'MANUAL');
 
     const second = await plugin._applyIncomingData(deviceId, { temperature: 'set' });
     assert.equal(second.applied.length, 1);
-    assert.equal(sentTempCalls.length, 1, 'Skips duplicate write once mode is MANUAL and setpoint is 21');
+    assert.equal(sentTempCalls.length, 2, 'Skips duplicate write once mode is MANUAL and setpoint is 21');
   } finally {
     fakeDevices.getById = origGetById;
     mappings.getRules = origGetRules;

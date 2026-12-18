@@ -566,6 +566,14 @@ Heizgruppe zuvor im Automatikmodus, schaltet sie zurück auf Automatik (das Prof
 zurückgeschrieben. Wurde der Sollwert während des Termins von Hand geändert,
 bleibt diese Änderung erhalten.
 
+Dabei berücksichtigt das Plugin, dass die HCU im manuellen Modus den letzten
+Sollwert als Manualwert der Gruppe merkt und beim Wechsel auf Manuell eben
+diesen wiederherstellt. Bevor die Heizgruppe zurück auf Automatik geschaltet
+wird, schreibt das Plugin daher zunächst den Sollwert von vor dem Termin –
+sonst würde der Raum bei der nächsten manuellen Schaltung in der App mit der
+Termin-Temperatur starten. Aus demselben Grund stellt das Plugin zu Terminbeginn
+erst auf Manuell und schreibt danach die Termin-Temperatur.
+
 Weil das Plugin das Terminende selbst zurückstellt, gilt: Läuft das Plugin nicht
 (z. B. Container gestoppt), bleibt der Raum bis zum nächsten Plugin-Start auf der
 Termin-Temperatur; der gesicherte Zustand überlebt den Neustart und wird dann

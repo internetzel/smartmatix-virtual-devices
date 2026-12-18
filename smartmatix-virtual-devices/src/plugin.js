@@ -1338,7 +1338,22 @@ class Plugin {
     if (!group) throw new Error('Heizgruppe ist im HCU-Systemzustand nicht verfügbar.');
     const previous = group.setPointTemperature;
 
-    return this._sendHeatingGroupRequest(
+    // Die HCU schaltet den Modus nicht von selbst: setSetPointTemperature
+    // schreibt nur den Sollwert, waehrend die Gruppe im Automatikmodus und
+    // damit in der App im Profil verbleibt. Der Modus muss daher explizit
+    // auf MANuell gestellt werden - vor dem Sollwert, damit der Sollwert
+    // in jedem Fall der letzte Schreibvorgang bleibt.
+    const switchToManual = group.controlMode === 'MANUAL'
+      ? Promise.resolve()
+      : this._sendHeatingGroupRequest(
+        groupId,
+        '/hmip/group/heating/setControlMode',
+        { controlMode: 'MANUAL' },
+        (currentGroup) => {
+          currentGroup.controlMode = 'MANUAL';
+        });
+
+    return switchToManual.then(() => this._sendHeatingGroupRequest(
       groupId,
       '/hmip/group/heating/setSetPointTemperature',
       { setPointTemperature: value },
@@ -1347,7 +1362,7 @@ class Plugin {
           currentGroup.setPointTemperature = value;
         }
         currentGroup.controlMode = 'MANUAL';
-      });
+      }));
   }
 
   /**
@@ -1366,9 +1381,14 @@ class Plugin {
   /**
    * Stellt den Zustand wieder her, den ein Raum vor dem Kalendertermin hatte.
    *
-   * Lief die Heizgruppe zuvor automatisch, genügt die Rückkehr in den
-   * Automatikmodus – das Profil übernimmt wieder. Lief sie zuvor von Hand,
-   * wird der gesicherte Sollwert zurückgeschrieben.
+   * Lief die Heizgruppe zuvor automatisch, wird zunächst der gesicherte
+   * Sollwert geschrieben und erst danach in den Automatikmodus zurückgeschaltet:
+   * Die HCU merkt sich im manuellen Modus den letzten Sollwert als neuen
+   * Manualwert der Gruppe. Ohne diesen Zwischenschritt würde der Raum bei der
+   * nächsten manuellen Schaltung in der App mit der Termin-Temperatur starten,
+   * statt mit dem Wert von vor dem Termin. Lief die Gruppe zuvor von Hand,
+   * wird der gesicherte Sollwert ebenfalls zurückgeschrieben und der manuelle
+   * Modus bleibt bestehen.
    *
    * @param {string} deviceId
    * @param {object} stored – gesicherter Zustand des Schedulers
@@ -1376,6 +1396,9 @@ class Plugin {
   async _restoreCalendarValue(deviceId, stored) {
     if (stored.target === mappings.HEATING_GROUP_TARGET
       && stored.controlMode === 'AUTOMATIC') {
+      if (!sameValue(stored.previous, stored.applied)) {
+        await this._writeAttribute(deviceId, stored.target, stored.previous);
+      }
       await this._setHeatingGroupControlMode(deviceId, 'AUTOMATIC');
       return `${stored.target} zurueck auf AUTOMATIC.`;
     }
